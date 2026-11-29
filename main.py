@@ -38,11 +38,17 @@ LIMIAR_GORJETA_ALTA_USD = 0.60
 
 PERCENTUAL_FUNDO_INFRA = 0.30      # 30% -> Infraestrutura, Melhorias, Projetos e Taxas
 PERCENTUAL_LUCRO_LIVRE = 0.70      # 70% -> Administração / Lucro Livre
-RESERVA_MINIMA_ETH_USD = float(os.getenv("RESERVA_MINIMA_ETH_USD", "20.0"))  # Reserva de giro em ETH
+RESERVA_MINIMA_ETH_USD = float(os.getenv("RESERVA_MINIMA_ETH_USD", "0.0"))  # 0.0 desativa aviso de reserva
 
-INTERVALO_ENTRE_OPS_SEG = float(os.getenv("INTERVALO_ENTRE_OPS_SEG", "10.0"))
-BLOCOS_ESPERA_CONFIRMACAO = 2      # Na Base (~2s/bloco no simulador), 2 blocos para confirmação
-TEMPO_MAXIMO_CICLO_SEG = float(os.getenv("TEMPO_MAXIMO_CICLO_SEG", "18.0"))
+# Controles de velocidade e cadência (em segundos) para competir na Base
+INTERVALO_ENTRE_OPS_SEG = float(os.getenv("INTERVALO_ENTRE_OPS_SEG", "1.0"))
+BLOCOS_ESPERA_CONFIRMACAO = int(os.getenv("BLOCOS_ESPERA_CONFIRMACAO", "1"))
+TEMPO_MAXIMO_CICLO_SEG = float(os.getenv("TEMPO_MAXIMO_CICLO_SEG", "6.0"))
+PAUSA_ENTRE_CICLOS_SEG = float(os.getenv("PAUSA_ENTRE_CICLOS_SEG", "0.25"))
+INTERVALO_VARREDURA_SEG = float(os.getenv("INTERVALO_VARREDURA_SEG", "0.0"))
+LIMITE_COFRES_POR_CICLO = int(os.getenv("LIMITE_COFRES_POR_CICLO", "60"))
+TIMEOUT_RPC_SEG = float(os.getenv("TIMEOUT_RPC_SEG", "3.0"))
+
 RPC_BASE = os.getenv("RPC_BASE", "https://mainnet.base.org").strip()
 
 # Preço dinâmico do ETH (com fallback para PRECO_ETH_USD)
@@ -140,7 +146,7 @@ def atualizar_preco_eth_usd():
 
     if PRICE_SOURCE == "coinbase":
         try:
-            resp = requests.get("https://api.coinbase.com/v2/prices/ETH-USD/spot", timeout=5)
+            resp = requests.get("https://api.coinbase.com/v2/prices/ETH-USD/spot", timeout=3)
             resp.raise_for_status()
             valor = float(resp.json()["data"]["amount"])
             if valor > 0:
@@ -218,7 +224,6 @@ def obter_cliente_sheets():
 
 
 def obter_aba_diaria_sheets(data_brt_str: str):
-    """Retorna/cria a aba do dia (ex.: '2026-11-29', janela 00:00:00 a 23:59:59 BRT)."""
     if data_brt_str in _abas_cache:
         return _abas_cache[data_brt_str]
     cliente = obter_cliente_sheets()
@@ -449,7 +454,7 @@ async function atualizarPainel() {
   }
 }
 atualizarPainel();
-setInterval(atualizarPainel, 5000);
+setInterval(atualizarPainel, 2000);
 </script>
 </body>
 </html>
@@ -486,9 +491,9 @@ def iniciar_servidor_web():
 
 def carregar_cofres_base():
     lista_est = []
-    for tentativa in range(3):
+    for _ in range(3):
         try:
-            resp = requests.get("https://api.beefy.finance/vaults/base", timeout=10)
+            resp = requests.get("https://api.beefy.finance/vaults/base", timeout=8)
             if resp.status_code == 200:
                 for v in resp.json():
                     if v.get("status") == "active" and v.get("strategy"):
@@ -502,7 +507,7 @@ def carregar_cofres_base():
                 if lista_est:
                     break
         except Exception:
-            time.sleep(1.5)
+            time.sleep(0.5)
     return lista_est[:LIMITE_COFRES]
 
 
@@ -542,6 +547,8 @@ def obter_base_fee(w3):
 
 
 def verificar_reserva_gas_usd(w3, executor_addr, preco_eth_usd):
+    if RESERVA_MINIMA_ETH_USD <= 0:
+        return
     try:
         saldo_eth_wei = w3.eth.get_balance(executor_addr)
         saldo_eth_usd = float(Web3.from_wei(saldo_eth_wei, "ether")) * preco_eth_usd
@@ -639,15 +646,15 @@ def simular_corrida_boca_cofre(w3, contrato, executor_addr, bloco_chegada, last_
         return False, "Chegou na boca, mas contrato reverteria (sem liquidez)"
     latencia_ms = int((time.time() - t0) * 1000)
 
-    bloco_alvo = bloco_chegada + BLOCOS_ESPERA_CONFIRMACAO
-    while True:
+    bloco_alvo = bloco_chegada + max(0, BLOCOS_ESPERA_CONFIRMACAO)
+    while bloco_alvo > bloco_chegada:
         try:
             bloco_agora = w3.eth.block_number
             if bloco_agora >= bloco_alvo:
                 break
         except Exception:
             pass
-        time.sleep(0.6)
+        time.sleep(0.25)
 
     try:
         last_harvest_depois = contrato.functions.lastHarvest().call()
@@ -663,7 +670,7 @@ def simular_corrida_boca_cofre(w3, contrato, executor_addr, bloco_chegada, last_
 
 
 def executar_motor():
-    w3 = Web3(Web3.HTTPProvider(RPC_BASE, request_kwargs={"timeout": 6}))
+    w3 = Web3(Web3.HTTPProvider(RPC_BASE, request_kwargs={"timeout": TIMEOUT_RPC_SEG}))
     estrategias_base = carregar_cofres_base()
 
     executor_addr = ENDERECO_SIMULADOR
@@ -672,7 +679,8 @@ def executar_motor():
 
     print(
         f"🚀 Motor iniciado | Modo: {painel_dados['modo_operacao']} | "
-        f"Carteira: {executor_addr} | Cofres: {len(estrategias_base)}",
+        f"Carteira: {executor_addr} | Cofres: {len(estrategias_base)} | "
+        f"CicloMax: {TEMPO_MAXIMO_CICLO_SEG}s | IntOp: {INTERVALO_ENTRE_OPS_SEG}s",
         flush=True
     )
 
@@ -685,6 +693,7 @@ def executar_motor():
 
     ciclo = 0
     ultima_op_ts = 0.0
+    indice_cofre = 0
 
     while True:
         ciclo += 1
@@ -693,32 +702,33 @@ def executar_motor():
         verificar_virada_dia_brt(hora_brasilia_str("%Y-%m-%d"))
 
         if circuito_bloqueado():
-            time.sleep(10)
+            time.sleep(5)
             continue
 
         preco_eth_usd = atualizar_preco_eth_usd()
 
-        if ciclo % 60 == 0 or not estrategias_base:
+        if ciclo % 120 == 0 or not estrategias_base:
             novos_cofres = carregar_cofres_base()
             if novos_cofres:
                 estrategias_base = novos_cofres
+                indice_cofre = indice_cofre % max(1, len(estrategias_base))
                 with lock_dados:
                     painel_dados["cofres_monitorados"] = len(estrategias_base)
 
-        if ciclo % 10 == 0:
+        if ciclo % 25 == 0:
             verificar_e_reabastecer_gas(w3)
             if MODO_ATIVO_ONCHAIN:
                 verificar_reserva_gas_usd(w3, executor_addr, preco_eth_usd)
 
         if not w3.is_connected():
-            time.sleep(5)
+            time.sleep(2)
             continue
 
         try:
             bloco = w3.eth.block_number
             gas_price_wei = obter_base_fee(w3)
         except Exception:
-            time.sleep(5)
+            time.sleep(2)
             continue
 
         with lock_dados:
@@ -727,26 +737,35 @@ def executar_motor():
             painel_dados["ultima_atualizacao"] = hora_brasilia_str("%H:%M:%S")
             painel_dados["status"] = f"Varrendo faixa blindada no Bloco #{bloco}..."
 
-        for idx, est in enumerate(estrategias_base):
+        total_cofres = len(estrategias_base)
+        passos_no_ciclo = min(total_cofres, max(1, LIMITE_COFRES_POR_CICLO))
+
+        for passo in range(passos_no_ciclo):
             if circuito_bloqueado():
                 break
 
-            if time.time() - inicio_ciclo >= TEMPO_MAXIMO_CICLO_SEG:
+            if TEMPO_MAXIMO_CICLO_SEG > 0 and (time.time() - inicio_ciclo) >= TEMPO_MAXIMO_CICLO_SEG:
                 break
 
-            if idx > 0 and idx % 25 == 0:
+            est = estrategias_base[indice_cofre % total_cofres]
+            indice_cofre = (indice_cofre + 1) % total_cofres
+
+            if passo > 0 and passo % 20 == 0:
                 try:
                     bloco = w3.eth.block_number
                     gas_price_wei = obter_base_fee(w3)
                     with lock_dados:
                         painel_dados["bloco_atual"] = bloco
                         painel_dados["ultima_atualizacao"] = hora_brasilia_str("%H:%M:%S")
-                        painel_dados["status"] = f"Varrendo cofre {idx}/{len(estrategias_base)} • Bloco #{bloco}..."
+                        painel_dados["status"] = f"Varrendo {passo}/{passos_no_ciclo} • Bloco #{bloco}..."
                 except Exception:
                     pass
 
             if time.time() - ultima_op_ts < INTERVALO_ENTRE_OPS_SEG:
                 continue
+
+            if INTERVALO_VARREDURA_SEG > 0:
+                time.sleep(INTERVALO_VARREDURA_SEG)
 
             endereco = est["endereco"]
 
@@ -882,7 +901,9 @@ def executar_motor():
             painel_dados["ultima_atualizacao"] = hora_brasilia_str("%H:%M:%S")
             if not painel_dados["circuit_breaker"]:
                 painel_dados["status"] = f"Faixa blindada ativa ($0.03-$1.50) • Ciclo em {duracao:.1f}s"
-        time.sleep(1.5)
+
+        if PAUSA_ENTRE_CICLOS_SEG > 0:
+            time.sleep(PAUSA_ENTRE_CICLOS_SEG)
 
 
 if __name__ == "__main__":
