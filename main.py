@@ -21,7 +21,7 @@ except Exception:
 CHAIN_ID = 8453
 NOME_REDE = "Base"
 
-MODO_REAL = os.getenv("MODO_REAL", "false").lower() == "true"
+MODO_REAL = os.getenv("MODO_REAL", "false").strip().lower() == "true"
 PRIVATE_KEY = os.getenv("PRIVATE_KEY", "").strip()
 
 COTACAO_BRL = float(os.getenv("COTACAO_BRL", "5.80"))
@@ -46,7 +46,7 @@ TEMPO_MAXIMO_CICLO_SEG = float(os.getenv("TEMPO_MAXIMO_CICLO_SEG", "18.0"))
 RPC_BASE = os.getenv("RPC_BASE", "https://mainnet.base.org").strip()
 
 # Preço dinâmico do ETH (com fallback para PRECO_ETH_USD)
-PRICE_SOURCE = os.getenv("PRICE_SOURCE", "coinbase").lower()
+PRICE_SOURCE = os.getenv("PRICE_SOURCE", "coinbase").strip().lower()
 PRECO_ETH_USD = float(os.getenv("PRECO_ETH_USD", "3200.00"))
 INTERVALO_PRECO_SEG = int(os.getenv("INTERVALO_PRECO_SEG", "60"))
 
@@ -92,10 +92,12 @@ ABI_WETH = [
     {"inputs": [{"internalType": "uint256", "name": "wad", "type": "uint256"}], "name": "withdraw", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
 ]
 
+MODO_ATIVO_ONCHAIN = bool(MODO_REAL and PRIVATE_KEY)
+
 painel_dados = {
     "status": "Iniciando faixa blindada (US$ 0.03 - US$ 1.50)...",
     "conexao_base": False,
-    "modo_operacao": "REAL BLINDADO (ON-CHAIN)" if MODO_REAL else "DRY-RUN BLINDADO (ATÉ $1.50)",
+    "modo_operacao": "REAL BLINDADO (ON-CHAIN)" if MODO_ATIVO_ONCHAIN else "DRY-RUN BLINDADO (ATÉ $1.50)",
     "cofres_monitorados": 0,
     "bloco_atual": 0,
     "ciclo_atual": 0,
@@ -216,7 +218,7 @@ def obter_cliente_sheets():
 
 
 def obter_aba_diaria_sheets(data_brt_str: str):
-    """Retorna/cria a aba do dia (ex.: '2026-11-27', janela 00:00:00 a 23:59:59 BRT)."""
+    """Retorna/cria a aba do dia (ex.: '2026-11-29', janela 00:00:00 a 23:59:59 BRT)."""
     if data_brt_str in _abas_cache:
         return _abas_cache[data_brt_str]
     cliente = obter_cliente_sheets()
@@ -290,7 +292,9 @@ HTML_PAINEL = """<!DOCTYPE html>
   .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; border-bottom: 1px solid #1e293b; padding-bottom: 16px; }
   .title { font-size: 1.35rem; font-weight: 700; color: #f8fafc; display: flex; align-items: center; gap: 10px; }
   .badge { background: #1e3a8a; color: #93c5fd; padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; border: 1px solid #3b82f6; }
+  .badge.real { background: #064e3b; color: #6ee7b7; border-color: #10b981; }
   .dot { width: 8px; height: 8px; background: #3b82f6; border-radius: 50%; animation: pulse 1.5s infinite; }
+  .badge.real .dot { background: #10b981; }
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
   .sub { font-size: 0.85rem; color: #94a3b8; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; }
@@ -322,7 +326,7 @@ HTML_PAINEL = """<!DOCTYPE html>
 <body>
   <div class="header">
     <div>
-      <div class="title">🔵 Base M2M Arena <span class="badge"><span class="dot"></span> <span id="modo-badge">DRY-RUN BLINDADO</span></span></div>
+      <div class="title">🔵 Base M2M Arena <span class="badge" id="modo-pill"><span class="dot"></span> <span id="modo-badge">DRY-RUN BLINDADO</span></span></div>
       <div class="sub" id="status-line">Conectando ao motor...</div>
     </div>
     <div class="sub" id="clock-line">Atualizado: --:--:--</div>
@@ -396,6 +400,13 @@ async function atualizarPainel() {
   try {
     const resp = await fetch('/api/status', {cache: 'no-store'});
     const d = await resp.json();
+
+    const pill = document.getElementById('modo-pill');
+    if (d.modo_operacao.startsWith('REAL')) {
+      pill.classList.add('real');
+    } else {
+      pill.classList.remove('real');
+    }
 
     document.getElementById('modo-badge').textContent = d.modo_operacao;
     document.getElementById('status-line').textContent = d.status;
@@ -475,20 +486,23 @@ def iniciar_servidor_web():
 
 def carregar_cofres_base():
     lista_est = []
-    try:
-        resp = requests.get("https://api.beefy.finance/vaults/base", timeout=10)
-        if resp.status_code == 200:
-            for v in resp.json():
-                if v.get("status") == "active" and v.get("strategy"):
-                    try:
-                        lista_est.append({
-                            "nome": v.get("name", v.get("id")),
-                            "endereco": Web3.to_checksum_address(v["strategy"])
-                        })
-                    except Exception:
-                        continue
-    except Exception:
-        pass
+    for tentativa in range(3):
+        try:
+            resp = requests.get("https://api.beefy.finance/vaults/base", timeout=10)
+            if resp.status_code == 200:
+                for v in resp.json():
+                    if v.get("status") == "active" and v.get("strategy"):
+                        try:
+                            lista_est.append({
+                                "nome": v.get("name", v.get("id")),
+                                "endereco": Web3.to_checksum_address(v["strategy"])
+                            })
+                        except Exception:
+                            continue
+                if lista_est:
+                    break
+        except Exception:
+            time.sleep(1.5)
     return lista_est[:LIMITE_COFRES]
 
 
@@ -534,7 +548,7 @@ def verificar_reserva_gas_usd(w3, executor_addr, preco_eth_usd):
         if saldo_eth_usd < RESERVA_MINIMA_ETH_USD:
             print(
                 f"⛽ Aviso Reserva ETH: saldo atual ~US$ {saldo_eth_usd:.2f} "
-                f"(abaixo da reserva de US$ {RESERVA_MINIMA_ETH_USD:.2f} na carteira do iPad).",
+                f"(abaixo da reserva de US$ {RESERVA_MINIMA_ETH_USD:.2f}).",
                 flush=True
             )
     except Exception:
@@ -542,7 +556,7 @@ def verificar_reserva_gas_usd(w3, executor_addr, preco_eth_usd):
 
 
 def verificar_e_reabastecer_gas(w3):
-    if not MODO_REAL or not PRIVATE_KEY:
+    if not MODO_ATIVO_ONCHAIN:
         return
     try:
         conta = w3.eth.account.from_key(PRIVATE_KEY)
@@ -653,8 +667,14 @@ def executar_motor():
     estrategias_base = carregar_cofres_base()
 
     executor_addr = ENDERECO_SIMULADOR
-    if MODO_REAL and PRIVATE_KEY:
+    if MODO_ATIVO_ONCHAIN:
         executor_addr = w3.eth.account.from_key(PRIVATE_KEY).address
+
+    print(
+        f"🚀 Motor iniciado | Modo: {painel_dados['modo_operacao']} | "
+        f"Carteira: {executor_addr} | Cofres: {len(estrategias_base)}",
+        flush=True
+    )
 
     obter_aba_diaria_sheets(hora_brasilia_str("%Y-%m-%d"))
 
@@ -679,13 +699,15 @@ def executar_motor():
         preco_eth_usd = atualizar_preco_eth_usd()
 
         if ciclo % 60 == 0 or not estrategias_base:
-            estrategias_base = carregar_cofres_base()
-            with lock_dados:
-                painel_dados["cofres_monitorados"] = len(estrategias_base)
+            novos_cofres = carregar_cofres_base()
+            if novos_cofres:
+                estrategias_base = novos_cofres
+                with lock_dados:
+                    painel_dados["cofres_monitorados"] = len(estrategias_base)
 
         if ciclo % 10 == 0:
             verificar_e_reabastecer_gas(w3)
-            if MODO_REAL and PRIVATE_KEY:
+            if MODO_ATIVO_ONCHAIN:
                 verificar_reserva_gas_usd(w3, executor_addr, preco_eth_usd)
 
         if not w3.is_connected():
@@ -765,7 +787,7 @@ def executar_motor():
                 if lucro_liquido >= MARGEM_MINIMA_LUCRO_USD:
                     registrar_operacao_cb()
 
-                    if MODO_REAL and PRIVATE_KEY:
+                    if MODO_ATIVO_ONCHAIN:
                         venceu, tx_hash, gas_used, eff_price, err_det = executar_harvest_real(
                             w3, contrato, gas_estimado, gas_price_wei, priority_fee_wei
                         )
@@ -837,7 +859,7 @@ def executar_motor():
                         registrar_vitoria_sheets(data_brt, [
                             data_brt,
                             hora_brt,
-                            "REAL" if MODO_REAL else "DRY-RUN",
+                            "REAL" if MODO_ATIVO_ONCHAIN else "DRY-RUN",
                             bloco,
                             est["nome"],
                             round(lucro_liquido, 4),
