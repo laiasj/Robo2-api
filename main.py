@@ -1081,3 +1081,13 @@ def iniciar_servidor_web():
 if __name__ == "__main__":
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
     executar_motor()
+
+        with lock_dados:
+            perda_atual_dia = float(painel_dados["perda_dia_usd"])
+
+        if (perda_atual_dia + custo_total_usd) > MAX_PERDA_DIARIA_USD:
+            acionar_circuit_breaker(f"teto diário de US${MAX_PERDA_DIARIA_USD:.2f} atingido")
+            return {
+                "status": "BLOQUEADA",
+                "motivo": f"TETO_DIARIO_0_40 (${perda_atual_dia:.4f} + ${custo_total_usd:.4f})",
+            }
