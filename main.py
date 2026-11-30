@@ -1,4 +1,4 @@
-import os
+ import os
 import time
 import json
 import threading
@@ -57,9 +57,9 @@ MARGEM_MINIMA_LUCRO_USD = float(
     os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.03")
 )
 
-# NÃO PERMITIR OPERAÇÃO COM CUSTO ACIMA DESSE VALOR
+# Teto de custo de operação (0 = sem teto fixo de custo, decide pelo lucro líquido)
 MAX_CUSTO_OPERACAO_USD = float(
-    os.getenv("MAX_CUSTO_OPERACAO_USD", "0.08")
+    os.getenv("MAX_CUSTO_OPERACAO_USD", "0.0")
 )
 
 # TETO DO VALOR DE RECOMPENSA ANALISADO
@@ -845,8 +845,8 @@ def precheck_operacao(
             preco_eth
         )
 
-        # 6. Custo máximo
-        if custo_total_operacao_usd > MAX_CUSTO_OPERACAO_USD:
+        # 6. Teto opcional de custo (se MAX_CUSTO_OPERACAO_USD > 0)
+        if MAX_CUSTO_OPERACAO_USD > 0 and custo_total_operacao_usd > MAX_CUSTO_OPERACAO_USD:
 
             return False, (
                 f"GAS_ACIMA_LIMITE:"
@@ -972,7 +972,7 @@ def executar_harvest_real(
         lucro_liq_final = recompensa_liquida_slippage_usd - custo_total_usd
 
         if (
-            custo_total_usd > MAX_CUSTO_OPERACAO_USD
+            (MAX_CUSTO_OPERACAO_USD > 0 and custo_total_usd > MAX_CUSTO_OPERACAO_USD)
             or lucro_liq_final < MARGEM_MINIMA_LUCRO_USD
         ):
             return {
