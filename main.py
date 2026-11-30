@@ -27,9 +27,6 @@ MODO_REAL = (
     == "true"
 )
 
-# SEGUNDA TRAVA:
-# mesmo que MODO_REAL=true, o bot só entra em real se
-# CONFIRMAR_REAL=true.
 CONFIRMAR_REAL = (
     os.getenv("CONFIRMAR_REAL", "false")
     .strip()
@@ -77,7 +74,7 @@ MAX_PERDA_DIARIA_USD = float(
     os.getenv("MAX_PERDA_DIARIA_USD", "0.50")
 )
 
-# Trava / reserva mínima de ETH (padrão: US$ 2.00 para depósito de US$ 3.00)
+# Trava / reserva mínima de ETH (padrão: US$ 2.00)
 RESERVA_MINIMA_ETH_USD = float(
     os.getenv("RESERVA_MINIMA_ETH_USD", "2.00")
 )
@@ -183,16 +180,6 @@ else:
         "ether"
     )
 
-MINIMO_WETH_UNWRAP = Web3.to_wei(
-    float(os.getenv("MINIMO_WETH_UNWRAP", "0.002")),
-    "ether"
-)
-
-MAX_WETH_UNWRAP = Web3.to_wei(
-    float(os.getenv("MAX_WETH_UNWRAP", "0.01")),
-    "ether"
-)
-
 # ============================================================
 # TIMEZONE
 # ============================================================
@@ -281,19 +268,6 @@ ABI_WETH = [
             }
         ],
         "stateMutability": "view",
-        "type": "function"
-    },
-    {
-        "inputs": [
-            {
-                "internalType": "uint256",
-                "name": "wad",
-                "type": "uint256"
-            }
-        ],
-        "name": "withdraw",
-        "outputs": [],
-        "stateMutability": "nonpayable",
         "type": "function"
     }
 ]
@@ -662,8 +636,18 @@ def calcular_custo_gas_usd(
 
 
 # ============================================================
-# VERIFICAÇÃO DE SALDO
+# VERIFICAÇÃO DE SALDO (ETH + WETH)
 # ============================================================
+
+def obter_saldos_carteira(w3, endereco, contrato_weth):
+    eth_wei = int(w3.eth.get_balance(endereco))
+    weth_wei = 0
+    try:
+        weth_wei = int(contrato_weth.functions.balanceOf(endereco).call())
+    except Exception:
+        weth_wei = 0
+    return eth_wei, weth_wei
+
 
 def saldo_eth_usd(w3, endereco):
 
@@ -905,12 +889,13 @@ def precheck_operacao(
 
 
 # ============================================================
-# EXECUÇÃO REAL
+# EXECUÇÃO REAL (COM MEDIÇÃO REAL DE ETH + WETH)
 # ============================================================
 
 def executar_harvest_real(
     w3,
     contrato,
+    contrato_weth,
     executor
 ):
 
@@ -983,15 +968,17 @@ def executar_harvest_real(
                 )
             }
 
-        saldo = w3.eth.get_balance(
-            executor
+        eth_antes_wei, weth_antes_wei = obter_saldos_carteira(
+            w3,
+            executor,
+            contrato_weth
         )
 
         custo_maximo_wei = (
             gas_estimado * max_fee
         )
 
-        if saldo < (
+        if eth_antes_wei < (
             custo_maximo_wei
             + saldo_minimo_eth_wei()
         ):
@@ -1053,6 +1040,14 @@ def executar_harvest_real(
                 "tx": tx_hash_hex
             }
 
+        time.sleep(0.5)
+
+        eth_depois_wei, weth_depois_wei = obter_saldos_carteira(
+            w3,
+            executor,
+            contrato_weth
+        )
+
         gas_used = int(
             receipt.gasUsed
         )
@@ -1070,14 +1065,22 @@ def executar_harvest_real(
             effective_gas_price
         )
 
-        gas_real_eth = (
-            gas_real_wei / 10**18
-        )
-
         gas_real_usd = (
-            gas_real_eth *
+            (gas_real_wei / 10**18) *
             preco_eth
         )
+
+        delta_eth_usd = (
+            ((eth_depois_wei - eth_antes_wei) / 10**18) *
+            preco_eth
+        )
+
+        delta_weth_usd = (
+            ((weth_depois_wei - weth_antes_wei) / 10**18) *
+            preco_eth
+        )
+
+        lucro_real_usd = delta_eth_usd + delta_weth_usd
 
         return {
             "status": "CONFIRMADA",
@@ -1086,6 +1089,8 @@ def executar_harvest_real(
             "effective_gas_price": effective_gas_price,
             "gas_real_wei": gas_real_wei,
             "gas_real_usd": gas_real_usd,
+            "delta_weth_usd": delta_weth_usd,
+            "lucro_real_usd": lucro_real_usd,
             "block": receipt.blockNumber
         }
 
@@ -1197,6 +1202,11 @@ def executar_motor():
         )
 
         return
+
+    contrato_weth = w3.eth.contract(
+        address=WETH_BASE_ADDR,
+        abi=ABI_WETH
+    )
 
     executor = None
 
@@ -1446,6 +1456,7 @@ def executar_motor():
                 resultado = executar_harvest_real(
                     w3,
                     contrato,
+                    contrato_weth,
                     executor
                 )
 
@@ -1520,59 +1531,51 @@ def executar_motor():
 
                     continue
 
-                gas_real_usd = (
-                    resultado[
-                        "gas_real_usd"
-                    ]
-                )
-
+                gas_real_usd = resultado["gas_real_usd"]
+                delta_weth_usd = resultado["delta_weth_usd"]
+                lucro_real_usd = resultado["lucro_real_usd"]
                 tx = resultado["tx"]
+
+                with lock_dados:
+                    painel_dados["total_tentativas"] += 1
+                    painel_dados["gas_total_usd"] += gas_real_usd
+                    painel_dados["reverts_consecutivos"] = 0
+
+                    if lucro_real_usd > 0:
+                        painel_dados["vitorias"] += 1
+                        painel_dados["lucro_acumulado_usd"] += lucro_real_usd
+                        painel_dados["lucro_acumulado_brl"] = painel_dados["lucro_acumulado_usd"] * COTACAO_BRL
+                        painel_dados["fundo_30_usd"] = painel_dados["lucro_acumulado_usd"] * PERCENTUAL_FUNDO_INFRA
+                        painel_dados["fundo_30_brl"] = painel_dados["fundo_30_usd"] * COTACAO_BRL
+                        painel_dados["livre_70_usd"] = painel_dados["lucro_acumulado_usd"] * PERCENTUAL_LUCRO_LIVRE
+                        painel_dados["livre_70_brl"] = painel_dados["livre_70_usd"] * COTACAO_BRL
+                        resultado_label = "VITÓRIA REAL"
+                        lucro_tabela = lucro_real_usd
+                    else:
+                        painel_dados["sem_lucro"] += 1
+                        prejuizo_liquido = abs(lucro_real_usd)
+                        painel_dados["perda_dia_usd"] += prejuizo_liquido
+                        resultado_label = "SEM LUCRO COMPROVADO"
+                        lucro_tabela = lucro_real_usd
 
                 print(
                     f"✅ TX CONFIRMADA {nome} | "
+                    f"WETH +${delta_weth_usd:.4f} | "
                     f"Gas REAL ${gas_real_usd:.4f} | "
+                    f"Net REAL ${lucro_real_usd:.4f} | "
                     f"TX {tx}",
                     flush=True
                 )
 
-                with lock_dados:
-
-                    painel_dados[
-                        "total_tentativas"
-                    ] += 1
-
-                    painel_dados[
-                        "gas_total_usd"
-                    ] += gas_real_usd
-
-                    painel_dados[
-                        "perda_dia_usd"
-                    ] += gas_real_usd
-
-                    painel_dados[
-                        "sem_lucro"
-                    ] += 1
-
-                    painel_dados[
-                        "reverts_consecutivos"
-                    ] = 0
-
                 registrar_log_operacao(
                     nome,
-                    "SEM LUCRO COMPROVADO",
-                    0.0,
+                    resultado_label,
+                    lucro_tabela,
                     (
                         f"TX {tx} | "
-                        f"Gas real "
-                        f"${gas_real_usd:.4f}"
+                        f"WETH +${delta_weth_usd:.4f} | "
+                        f"Gas ${gas_real_usd:.4f}"
                     )
-                )
-
-                print(
-                    f"🛑 [SEM LUCRO COMPROVADO] "
-                    f"{nome} | "
-                    f"Gas ${gas_real_usd:.4f}",
-                    flush=True
                 )
 
                 with lock_dados:
