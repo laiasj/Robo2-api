@@ -551,7 +551,25 @@ def carregar_cofres_base():
 
             for item in dados:
 
-                if not item.get("active"):
+                if not isinstance(item, dict):
+                    continue
+
+                status_cofre = str(item.get("status", "")).strip().lower()
+                flag_ativa = item.get("active")
+                esta_inativo = (
+                    flag_ativa is False
+                    or status_cofre in {"eol", "paused", "closed", "inactive"}
+                )
+                esta_ativo = (
+                    not esta_inativo
+                    and (
+                        flag_ativa is True
+                        or status_cofre == "active"
+                        or (flag_ativa is None and not status_cofre)
+                    )
+                )
+
+                if not esta_ativo:
                     continue
 
                 if not item.get("strategy"):
