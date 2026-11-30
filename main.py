@@ -18,15 +18,9 @@ from web3 import Web3
 CHAIN_ID = 8453
 NOME_REDE = "Base"
 
-MODO_REAL = os.getenv(
-    "MODO_REAL",
-    "true"
-).lower() == "true"
+MODO_REAL = os.getenv("MODO_REAL", "true").lower() == "true"
 
-PRIVATE_KEY = os.getenv(
-    "PRIVATE_KEY",
-    ""
-).strip()
+PRIVATE_KEY = os.getenv("PRIVATE_KEY", "").strip()
 
 RPC_BASE = os.getenv(
     "RPC_BASE",
@@ -34,35 +28,23 @@ RPC_BASE = os.getenv(
 )
 
 COTACAO_BRL = float(
-    os.getenv(
-        "COTACAO_BRL",
-        "5.80"
-    )
+    os.getenv("COTACAO_BRL", "5.80")
 )
 
 # ============================================================
-# FAIXA ECONÔMICA
+# ECONOMIA
 # ============================================================
 
 MARGEM_MINIMA_LUCRO_USD = float(
-    os.getenv(
-        "MARGEM_MINIMA_LUCRO_USD",
-        "0.03"
-    )
+    os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.03")
 )
 
 TETO_ATAQUE_LUCRO_USD = float(
-    os.getenv(
-        "TETO_ATAQUE_LUCRO_USD",
-        "1.50"
-    )
+    os.getenv("TETO_ATAQUE_LUCRO_USD", "1.50")
 )
 
 DESCONTO_SLIPPAGE_REAL = float(
-    os.getenv(
-        "DESCONTO_SLIPPAGE_REAL",
-        "0.85"
-    )
+    os.getenv("DESCONTO_SLIPPAGE_REAL", "0.85")
 )
 
 # ============================================================
@@ -74,49 +56,28 @@ GORJETA_010_059 = 0.15
 GORJETA_060_150 = 0.22
 
 MIN_PRIORITY_FEE_GWEI = float(
-    os.getenv(
-        "MIN_PRIORITY_FEE_GWEI",
-        "0.001"
-    )
+    os.getenv("MIN_PRIORITY_FEE_GWEI", "0.001")
 )
 
 MAX_PRIORITY_FEE_GWEI = float(
-    os.getenv(
-        "MAX_PRIORITY_FEE_GWEI",
-        "0.25"
-    )
+    os.getenv("MAX_PRIORITY_FEE_GWEI", "0.25")
 )
 
 # ============================================================
 # DIVISÃO DO LUCRO
-#
-# IMPORTANTE:
-#
-# 30% = seu FUNDO OPERACIONAL
-#      Render
-#      Kicknode
-#      APIs
-#      IAs
-#      infraestrutura
-#      melhorias
-#
-# 70% = seu LUCRO LIVRE
-#
-# Isso NÃO é taxa da blockchain.
 # ============================================================
 
 PERCENTUAL_FUNDO_OPERACIONAL = float(
-    os.getenv(
-        "PERCENTUAL_FUNDO_OPERACIONAL",
-        "0.30"
-    )
+    os.getenv("PERCENTUAL_FUNDO_OPERACIONAL", "0.30")
 )
 
 PERCENTUAL_LUCRO_LIVRE = float(
-    os.getenv(
-        "PERCENTUAL_LUCRO_LIVRE",
-        "0.70"
-    )
+    os.getenv("PERCENTUAL_LUCRO_LIVRE", "0.70")
+)
+
+# Compatibilidade com versões anteriores
+PERCENTUAL_FUNDO_INFRA = (
+    PERCENTUAL_FUNDO_OPERACIONAL
 )
 
 # ============================================================
@@ -124,77 +85,47 @@ PERCENTUAL_LUCRO_LIVRE = float(
 # ============================================================
 
 INTERVALO_ENTRE_OPS_SEG = float(
-    os.getenv(
-        "INTERVALO_ENTRE_OPS_SEG",
-        "1.0"
-    )
+    os.getenv("INTERVALO_ENTRE_OPS_SEG", "1.0")
 )
 
 PAUSA_ENTRE_CICLOS_SEG = float(
-    os.getenv(
-        "PAUSA_ENTRE_CICLOS_SEG",
-        "0.10"
-    )
+    os.getenv("PAUSA_ENTRE_CICLOS_SEG", "0.10")
 )
 
 INTERVALO_VARREDURA_SEG = float(
-    os.getenv(
-        "INTERVALO_VARREDURA_SEG",
-        "0.0"
-    )
+    os.getenv("INTERVALO_VARREDURA_SEG", "0.0")
 )
 
 LIMITE_COFRES = int(
-    os.getenv(
-        "LIMITE_COFRES",
-        "500"
-    )
+    os.getenv("LIMITE_COFRES", "500")
 )
 
 LIMITE_COFRES_POR_CICLO = int(
-    os.getenv(
-        "LIMITE_COFRES_POR_CICLO",
-        "60"
-    )
+    os.getenv("LIMITE_COFRES_POR_CICLO", "60")
 )
 
 TEMPO_MAXIMO_CICLO_SEG = float(
-    os.getenv(
-        "TEMPO_MAXIMO_CICLO_SEG",
-        "6.0"
-    )
+    os.getenv("TEMPO_MAXIMO_CICLO_SEG", "6.0")
 )
 
 # ============================================================
-# RPC / TX
+# RPC / TRANSAÇÃO
 # ============================================================
 
 TIMEOUT_RPC_SEG = float(
-    os.getenv(
-        "TIMEOUT_RPC_SEG",
-        "3.0"
-    )
+    os.getenv("TIMEOUT_RPC_SEG", "5.0")
 )
 
 TIMEOUT_TX_SEG = float(
-    os.getenv(
-        "TIMEOUT_TX_SEG",
-        "45"
-    )
+    os.getenv("TIMEOUT_TX_SEG", "45")
 )
 
 BASE_FEE_MULTIPLIER = float(
-    os.getenv(
-        "BASE_FEE_MULTIPLIER",
-        "2.0"
-    )
+    os.getenv("BASE_FEE_MULTIPLIER", "2.0")
 )
 
 GAS_LIMIT_MULTIPLIER = float(
-    os.getenv(
-        "GAS_LIMIT_MULTIPLIER",
-        "1.05"
-    )
+    os.getenv("GAS_LIMIT_MULTIPLIER", "1.05")
 )
 
 # ============================================================
@@ -202,17 +133,11 @@ GAS_LIMIT_MULTIPLIER = float(
 # ============================================================
 
 MAX_PERDA_DIARIA_USD = float(
-    os.getenv(
-        "MAX_PERDA_DIARIA_USD",
-        "5.00"
-    )
+    os.getenv("MAX_PERDA_DIARIA_USD", "5.00")
 )
 
 MAX_REVERTS_CONSECUTIVOS = int(
-    os.getenv(
-        "MAX_REVERTS_CONSECUTIVOS",
-        "4"
-    )
+    os.getenv("MAX_REVERTS_CONSECUTIVOS", "4")
 )
 
 # ============================================================
@@ -220,17 +145,19 @@ MAX_REVERTS_CONSECUTIVOS = int(
 # ============================================================
 
 ETH_USD_FALLBACK = float(
-    os.getenv(
-        "ETH_USD_FALLBACK",
-        "3200"
-    )
+    os.getenv("ETH_USD_FALLBACK", "3200")
 )
 
 ETH_PRECO_CACHE_SEG = int(
-    os.getenv(
-        "ETH_PRECO_CACHE_SEG",
-        "60"
-    )
+    os.getenv("ETH_PRECO_CACHE_SEG", "60")
+)
+
+# ============================================================
+# RECOMPENSA
+# ============================================================
+
+RECOMPENSA_DECIMAIS = int(
+    os.getenv("RECOMPENSA_DECIMAIS", "18")
 )
 
 # ============================================================
@@ -242,24 +169,25 @@ WETH_BASE = Web3.to_checksum_address(
 )
 
 ETH_MINIMO = float(
-    os.getenv(
-        "ETH_MINIMO",
-        "0.003"
-    )
+    os.getenv("ETH_MINIMO", "0.003")
 )
 
 ETH_MINIMO_UNWRAP = float(
-    os.getenv(
-        "ETH_MINIMO_UNWRAP",
-        "0.002"
-    )
+    os.getenv("ETH_MINIMO_UNWRAP", "0.002")
 )
 
 ETH_MAX_UNWRAP = float(
+    os.getenv("ETH_MAX_UNWRAP", "0.01")
+)
+
+# IMPORTANTE:
+# deixamos desligado por padrão para não criar
+# uma transação extra automaticamente.
+AUTO_UNWRAP_WETH = (
     os.getenv(
-        "ETH_MAX_UNWRAP",
-        "0.01"
-    )
+        "AUTO_UNWRAP_WETH",
+        "false"
+    ).lower() == "true"
 )
 
 # ============================================================
@@ -325,7 +253,6 @@ STRATEGY_ABI = [
     }
 ]
 
-
 WETH_ABI = [
     {
         "inputs": [],
@@ -357,7 +284,7 @@ WETH_ABI = [
 
 
 # ============================================================
-# ESTADO DO PAINEL
+# ESTADO
 # ============================================================
 
 lock = threading.RLock()
@@ -365,7 +292,6 @@ nonce_lock = threading.Lock()
 
 painel = {
     "status": "INICIANDO",
-
     "modo": (
         "REAL BLINDADO (ON-CHAIN)"
         if MODO_REAL
@@ -385,7 +311,6 @@ painel = {
     "corridas_perdidas": 0,
     "corridas_revertidas": 0,
     "corridas_pendentes": 0,
-
     "corridas_sem_margem": 0,
 
     "lucro_bruto_usd": 0.0,
@@ -413,10 +338,6 @@ painel = {
     "operacoes": []
 }
 
-
-# ============================================================
-# CACHE
-# ============================================================
 
 eth_cache = {
     "preco": ETH_USD_FALLBACK,
@@ -453,13 +374,6 @@ def wei_para_eth(valor):
             int(valor),
             "ether"
         )
-    )
-
-
-def eth_para_wei(valor):
-
-    return int(
-        float(valor) * 10**18
     )
 
 
@@ -515,7 +429,7 @@ def log(mensagem):
 
 
 # ============================================================
-# ETH
+# PREÇO ETH
 # ============================================================
 
 def obter_preco_eth():
@@ -591,13 +505,13 @@ def obter_percentual_gorjeta(
         and lucro_usd <= 1.50
     ):
 
-        return GORJETA_3
+        return GORJETA_060_150
 
     if lucro_usd > 0.10:
 
-        return GORJETA_2
+        return GORJETA_010_059
 
-    return GORJETA_1
+    return GORJETA_ATE_010
 
 
 def calcular_gorjeta_dinamica_wei(
@@ -671,7 +585,6 @@ def obter_base_fee(w3):
             )
 
     except Exception:
-
         pass
 
     return int(
@@ -680,7 +593,7 @@ def obter_base_fee(w3):
 
 
 # ============================================================
-# GAS
+# GAS USD
 # ============================================================
 
 def calcular_gas_usd(
@@ -703,181 +616,380 @@ def calcular_gas_usd(
 
 
 # ============================================================
-# CIRCUIT BREAKER
+# BEEFY - EXTRAÇÃO ROBUSTA
 # ============================================================
 
-def registrar_revert():
+def extrair_lista_vaults(payload):
 
-    with lock:
+    if isinstance(
+        payload,
+        list
+    ):
 
-        painel[
-            "corridas_revertidas"
-        ] += 1
+        return payload
 
-        painel[
-            "reverts_consecutivos"
-        ] += 1
+    if not isinstance(
+        payload,
+        dict
+    ):
 
-        if (
-            painel[
-                "reverts_consecutivos"
-            ]
-            >= MAX_REVERTS_CONSECUTIVOS
+        return []
+
+    # Possíveis formatos de API
+
+    for chave in (
+        "vaults",
+        "data",
+        "results",
+        "items"
+    ):
+
+        valor = payload.get(
+            chave
+        )
+
+        if isinstance(
+            valor,
+            list
         ):
 
-            painel[
-                "circuit_breaker"
-            ] = True
+            return valor
 
-            painel[
-                "status"
-            ] = "CIRCUIT BREAKER"
+    # Algumas APIs podem retornar
+    # um objeto indexado pelo ID.
 
-    log(
-        "🔴 REVERT | "
-        f"Consecutivos: "
-        f"{painel['reverts_consecutivos']}"
+    candidatos = []
+
+    for valor in payload.values():
+
+        if isinstance(
+            valor,
+            list
+        ):
+
+            candidatos.extend(
+                valor
+            )
+
+    return candidatos
+
+
+def encontrar_valor(
+    objeto,
+    chaves
+):
+
+    if not isinstance(
+        objeto,
+        dict
+    ):
+
+        return None
+
+    for chave in chaves:
+
+        valor = objeto.get(
+            chave
+        )
+
+        if valor not in (
+            None,
+            "",
+            False
+        ):
+
+            return valor
+
+    return None
+
+
+def extrair_strategy(vault):
+
+    # Campos diretos
+
+    valor = encontrar_valor(
+        vault,
+        [
+            "strategy",
+            "strategyAddress",
+            "strategy_address"
+        ]
     )
 
+    if valor:
 
-def registrar_vitoria():
+        return valor
 
-    with lock:
+    # Campos aninhados
 
-        painel[
-            "corridas_vencidas"
-        ] += 1
+    for chave in (
+        "strategy",
+        "strategyData"
+    ):
 
-        painel[
-            "reverts_consecutivos"
-        ] = 0
+        bloco = vault.get(
+            chave
+        )
+
+        if isinstance(
+            bloco,
+            dict
+        ):
+
+            valor = encontrar_valor(
+                bloco,
+                [
+                    "address",
+                    "strategyAddress"
+                ]
+            )
+
+            if valor:
+
+                return valor
+
+    return None
 
 
-def registrar_perda():
+def extrair_chain(vault):
 
-    with lock:
+    valor = encontrar_valor(
+        vault,
+        [
+            "chain",
+            "network",
+            "chainId"
+        ]
+    )
 
-        painel[
-            "corridas_perdidas"
-        ] += 1
+    if valor is None:
+
+        return ""
+
+    return str(
+        valor
+    ).lower().strip()
 
 
-# ============================================================
-# BEEFY
-# ============================================================
+def extrair_nome(vault):
+
+    valor = encontrar_valor(
+        vault,
+        [
+            "name",
+            "displayName",
+            "id",
+            "vaultId"
+        ]
+    )
+
+    if valor:
+
+        return str(
+            valor
+        )
+
+    return "Vault sem nome"
+
 
 def carregar_cofres_base():
 
-    try:
+    endpoints = [
+        f"{BEEFY_API}/vaults",
+        f"{BEEFY_API}/api/vaults"
+    ]
 
-        resposta = requests.get(
-            f"{BEEFY_API}/vaults",
-            timeout=TIMEOUT_RPC_SEG
-        )
+    ultimo_erro = ""
 
-        resposta.raise_for_status()
+    for endpoint in endpoints:
 
-        dados = resposta.json()
+        try:
 
-        cofres = []
+            log(
+                "🌐 Consultando Beefy: "
+                f"{endpoint}"
+            )
 
-        for vault in dados:
+            resposta = requests.get(
+                endpoint,
+                timeout=15
+            )
 
-            if not isinstance(
-                vault,
-                dict
-            ):
+            log(
+                "🌐 Beefy HTTP "
+                f"{resposta.status_code}"
+            )
 
-                continue
+            resposta.raise_for_status()
 
-            if not vault.get(
-                "active",
-                False
-            ):
+            payload = (
+                resposta.json()
+            )
 
-                continue
-
-            cadeia = str(
-                vault.get(
-                    "chain",
-                    ""
-                )
-            ).lower()
-
-            if cadeia != "base":
-
-                continue
-
-            estrategia = (
-                vault.get(
-                    "strategy"
-                )
-                or vault.get(
-                    "strategyAddress"
+            vaults = (
+                extrair_lista_vaults(
+                    payload
                 )
             )
 
-            if not estrategia:
+            log(
+                "📦 Registros recebidos da Beefy: "
+                f"{len(vaults)}"
+            )
+
+            if not vaults:
 
                 continue
 
-            try:
+            cofres = []
 
-                estrategia = (
-                    Web3.to_checksum_address(
-                        estrategia
+            chains_detectadas = {}
+
+            for vault in vaults:
+
+                chain = (
+                    extrair_chain(
+                        vault
                     )
                 )
 
-            except Exception:
-
-                continue
-
-            cofres.append({
-                "id": vault.get(
-                    "id",
-                    ""
-                ),
-
-                "name": vault.get(
-                    "name",
-                    "Sem nome"
-                ),
-
-                "strategy": estrategia,
-
-                "vault": (
-                    vault.get(
-                        "vaultAddress"
+                chains_detectadas[
+                    chain
+                ] = (
+                    chains_detectadas.get(
+                        chain,
+                        0
                     )
-                    or vault.get(
-                        "address"
-                    )
-                    or ""
+                    + 1
                 )
-            })
 
-            if (
-                len(cofres)
-                >= LIMITE_COFRES
-            ):
+                # Aceita Base por nome
+                # ou pelo chain ID.
 
-                break
+                base = (
+                    chain == "base"
+                    or chain == "8453"
+                )
+
+                if not base:
+
+                    continue
+
+                strategy = (
+                    extrair_strategy(
+                        vault
+                    )
+                )
+
+                if not strategy:
+
+                    continue
+
+                try:
+
+                    strategy = (
+                        Web3.to_checksum_address(
+                            strategy
+                        )
+                    )
+
+                except Exception:
+
+                    continue
+
+                cofres.append({
+
+                    "id":
+                        str(
+                            encontrar_valor(
+                                vault,
+                                [
+                                    "id",
+                                    "vaultId"
+                                ]
+                            )
+                            or ""
+                        ),
+
+                    "name":
+                        extrair_nome(
+                            vault
+                        ),
+
+                    "strategy":
+                        strategy,
+
+                    "vault":
+                        str(
+                            encontrar_valor(
+                                vault,
+                                [
+                                    "vaultAddress",
+                                    "address"
+                                ]
+                            )
+                            or ""
+                        )
+                })
+
+                if (
+                    len(cofres)
+                    >= LIMITE_COFRES
+                ):
+
+                    break
+
+            log(
+                "🔎 Chains detectadas: "
+                + json.dumps(
+                    chains_detectadas
+                )
+            )
+
+            log(
+                "🟢 Cofres Base encontrados: "
+                f"{len(cofres)}"
+            )
+
+            # Mostra alguns exemplos
+            # para diagnóstico.
+
+            for exemplo in cofres[:5]:
+
+                log(
+                    "   └─ "
+                    f"{exemplo['name']} | "
+                    f"{exemplo['strategy']}"
+                )
+
+            if cofres:
+
+                return cofres
+
+        except Exception as e:
+
+            ultimo_erro = str(
+                e
+            )
+
+            log(
+                "⚠️ Falha endpoint Beefy: "
+                f"{ultimo_erro[:250]}"
+            )
+
+    log(
+        "🔴 NÃO FOI POSSÍVEL CARREGAR "
+        "COFRES DA BASE."
+    )
+
+    if ultimo_erro:
 
         log(
-            "📦 Cofres Base carregados: "
-            f"{len(cofres)}"
+            "🔴 Último erro: "
+            f"{ultimo_erro[:300]}"
         )
 
-        return cofres
-
-    except Exception as e:
-
-        log(
-            f"🔴 Erro ao carregar cofres: {e}"
-        )
-
-        return []
+    return []
 
 
 # ============================================================
@@ -896,47 +1008,7 @@ def obter_strategy(
 
 
 # ============================================================
-# LEITURA DE OPORTUNIDADE
-# ============================================================
-
-def ler_oportunidade(
-    w3,
-    endereco_strategy
-):
-
-    strategy = obter_strategy(
-        w3,
-        endereco_strategy
-    )
-
-    paused = (
-        strategy.functions
-        .paused()
-        .call()
-    )
-
-    last_harvest = (
-        strategy.functions
-        .lastHarvest()
-        .call()
-    )
-
-    reward = (
-        strategy.functions
-        .callReward()
-        .call()
-    )
-
-    return (
-        strategy,
-        bool(paused),
-        int(last_harvest),
-        int(reward)
-    )
-
-
-# ============================================================
-# REWARD
+# REWARD USD
 # ============================================================
 
 def calcular_reward_usd(
@@ -946,7 +1018,9 @@ def calcular_reward_usd(
 
     reward_eth = (
         float(reward_raw)
-        / 10**18
+        / (
+            10 ** RECOMPENSA_DECIMAIS
+        )
     )
 
     return (
@@ -957,7 +1031,7 @@ def calcular_reward_usd(
 
 
 # ============================================================
-# REGISTRO OPERAÇÃO
+# REGISTRO
 # ============================================================
 
 def adicionar_operacao(
@@ -1056,11 +1130,13 @@ def validacao_final(
 
     try:
 
-        if (
+        pausado = (
             strategy.functions
             .paused()
             .call()
-        ):
+        )
+
+        if pausado:
 
             return (
                 False,
@@ -1074,10 +1150,9 @@ def validacao_final(
             .call()
         )
 
-        if int(
-            last_harvest_atual
-        ) != int(
-            last_harvest_anterior
+        if (
+            int(last_harvest_atual)
+            != int(last_harvest_anterior)
         ):
 
             return (
@@ -1092,9 +1167,10 @@ def validacao_final(
             .call()
         )
 
-        if int(
-            reward_atual
-        ) <= 0:
+        if (
+            int(reward_atual)
+            <= 0
+        ):
 
             return (
                 False,
@@ -1102,14 +1178,12 @@ def validacao_final(
                 0
             )
 
-        # Simulação final on-chain.
-        #
-        # Não envia a transação.
-        # Apenas verifica se o harvest ainda
-        # é executável neste momento.
+        # Simulação final:
+        # não envia a TX.
 
         strategy.functions.harvest().call({
-            "from": executor
+            "from":
+                executor
         })
 
         return (
@@ -1142,15 +1216,12 @@ def executar_harvest_real(
 
     try:
 
-        # ----------------------------------------------------
-        # GAS
-        # ----------------------------------------------------
-
         gas_estimado = (
             strategy.functions
             .harvest()
             .estimate_gas({
-                "from": executor
+                "from":
+                    executor
             })
         )
 
@@ -1188,10 +1259,6 @@ def executar_harvest_real(
             )
         )
 
-        # ----------------------------------------------------
-        # SALDO
-        # ----------------------------------------------------
-
         saldo = int(
             w3.eth.get_balance(
                 executor
@@ -1203,11 +1270,13 @@ def executar_harvest_real(
             * max_fee
         )
 
-        if saldo < (
-            custo_maximo_wei
+        if (
+            saldo
+            < custo_maximo_wei
         ):
 
             return {
+
                 "status":
                     "SEM_SALDO_GAS",
 
@@ -1221,12 +1290,8 @@ def executar_harvest_real(
                     tip_usd,
 
                 "erro":
-                    "Saldo ETH insuficiente para gas."
+                    "Saldo ETH insuficiente."
             }
-
-        # ----------------------------------------------------
-        # NONCE
-        # ----------------------------------------------------
 
         with nonce_lock:
 
@@ -1274,7 +1339,7 @@ def executar_harvest_real(
                 )
             )
 
-            inicio_envio = (
+            inicio = (
                 time.perf_counter()
             )
 
@@ -1287,21 +1352,19 @@ def executar_harvest_real(
 
             tempo_envio = (
                 time.perf_counter()
-                - inicio_envio
+                - inicio
             )
 
-        tx_hex = tx_hash.hex()
+        tx_hex = (
+            tx_hash.hex()
+        )
 
         log(
             "🚀 TX ENVIADA | "
             f"{tx_hex} | "
             f"{tempo_envio * 1000:.0f}ms | "
-            f"tip=${tip_usd:.4f}"
+            f"priority={Web3.from_wei(prioridade, 'gwei'):.4f} gwei"
         )
-
-        # ----------------------------------------------------
-        # RECEIPT
-        # ----------------------------------------------------
 
         try:
 
@@ -1436,7 +1499,7 @@ def executar_harvest_real(
 
 
 # ============================================================
-# PROCESSAMENTO DA CORRIDA
+# PROCESSAMENTO
 # ============================================================
 
 def processar_corrida(
@@ -1447,51 +1510,59 @@ def processar_corrida(
     bloco
 ):
 
-    inicio = (
-        time.perf_counter()
-    )
-
     try:
 
-        (
-            strategy,
-            pausado,
-            last_harvest,
-            reward_raw
-        ) = ler_oportunidade(
-            w3,
-            cofre[
-                "strategy"
-            ]
+        strategy = (
+            obter_strategy(
+                w3,
+                cofre[
+                    "strategy"
+                ]
+            )
+        )
+
+        pausado = (
+            strategy.functions
+            .paused()
+            .call()
         )
 
         if pausado:
 
             return
 
-        reward_usd_estimado = (
+        last_harvest = (
+            strategy.functions
+            .lastHarvest()
+            .call()
+        )
+
+        reward_raw = (
+            strategy.functions
+            .callReward()
+            .call()
+        )
+
+        reward_usd = (
             calcular_reward_usd(
                 reward_raw,
                 eth_usd
             )
         )
 
-        # ----------------------------------------------------
-        # FILTRO BRUTO
-        # ----------------------------------------------------
-
         if (
-            reward_usd_estimado
+            reward_usd
             < MARGEM_MINIMA_LUCRO_USD
         ):
 
             return
 
         if (
-            reward_usd_estimado
-            >
-            TETO_ATAQUE_LUCRO_USD
-            * 1.15
+            reward_usd
+            > (
+                TETO_ATAQUE_LUCRO_USD
+                * 1.15
+            )
         ):
 
             return
@@ -1503,7 +1574,7 @@ def processar_corrida(
             ] += 1
 
         # ----------------------------------------------------
-        # ESTIMATE GAS
+        # GAS ESTIMATE
         # ----------------------------------------------------
 
         try:
@@ -1524,7 +1595,7 @@ def processar_corrida(
                 cofre,
                 bloco,
                 reward=
-                    reward_usd_estimado,
+                    reward_usd,
                 motivo=
                     "GAS_ESTIMATE: "
                     + str(e)[:120]
@@ -1541,16 +1612,12 @@ def processar_corrida(
             obter_base_fee(w3)
         )
 
-        # ----------------------------------------------------
-        # PRIMEIRA GORJETA
-        # ----------------------------------------------------
-
         (
             prioridade,
             percentual,
             tip_usd
         ) = calcular_gorjeta_dinamica_wei(
-            reward_usd_estimado,
+            reward_usd,
             eth_usd
         )
 
@@ -1562,7 +1629,7 @@ def processar_corrida(
             + prioridade
         )
 
-        gas_usd_estimado = (
+        gas_usd = (
             calcular_gas_usd(
                 gas_limit,
                 max_fee,
@@ -1570,13 +1637,13 @@ def processar_corrida(
             )
         )
 
-        lucro_antes_tip = (
-            reward_usd_estimado
-            - gas_usd_estimado
+        lucro_pre_tip = (
+            reward_usd
+            - gas_usd
         )
 
         if (
-            lucro_antes_tip
+            lucro_pre_tip
             < MARGEM_MINIMA_LUCRO_USD
         ):
 
@@ -1589,7 +1656,7 @@ def processar_corrida(
             return
 
         # ----------------------------------------------------
-        # RECALCULA GORJETA SOBRE LUCRO
+        # TIP DINÂMICA FINAL
         # ----------------------------------------------------
 
         (
@@ -1597,7 +1664,7 @@ def processar_corrida(
             percentual,
             tip_usd
         ) = calcular_gorjeta_dinamica_wei(
-            lucro_antes_tip,
+            lucro_pre_tip,
             eth_usd
         )
 
@@ -1609,7 +1676,7 @@ def processar_corrida(
             + prioridade
         )
 
-        gas_usd_estimado = (
+        gas_usd = (
             calcular_gas_usd(
                 gas_limit,
                 max_fee,
@@ -1618,8 +1685,8 @@ def processar_corrida(
         )
 
         lucro_estimado = (
-            reward_usd_estimado
-            - gas_usd_estimado
+            reward_usd
+            - gas_usd
             - tip_usd
         )
 
@@ -1643,9 +1710,14 @@ def processar_corrida(
 
             return
 
-        # ----------------------------------------------------
-        # CANDIDATA
-        # ----------------------------------------------------
+        log(
+            "🎯 CANDIDATA | "
+            f"{cofre['name']} | "
+            f"reward=${reward_usd:.4f} | "
+            f"gas=${gas_usd:.4f} | "
+            f"tip=${tip_usd:.4f} | "
+            f"net=${lucro_estimado:.4f}"
+        )
 
         with lock:
 
@@ -1653,17 +1725,8 @@ def processar_corrida(
                 "corridas_tentadas"
             ] += 1
 
-        log(
-            "🎯 CANDIDATA | "
-            f"{cofre['name']} | "
-            f"reward=${reward_usd_estimado:.4f} | "
-            f"gas=${gas_usd_estimado:.4f} | "
-            f"tip=${tip_usd:.4f} | "
-            f"net=${lucro_estimado:.4f}"
-        )
-
         # ----------------------------------------------------
-        # VALIDACAO IMEDIATA
+        # FINAL CHECK
         # ----------------------------------------------------
 
         (
@@ -1691,29 +1754,25 @@ def processar_corrida(
                     cofre,
                     bloco,
                     reward=
-                        reward_usd_estimado,
+                        reward_usd,
                     motivo=
-                        "Outro harvest chegou antes."
+                        "Outro harvest chegou primeiro."
                 )
 
                 log(
-                    "⚫ PERDEU CORRIDA | "
+                    "⚫ PERDEU | "
                     f"{cofre['name']} | "
-                    "outro harvest detectado"
+                    "outro harvest chegou primeiro"
                 )
 
             return
-
-        # ----------------------------------------------------
-        # REWARD FINAL
-        # ----------------------------------------------------
 
         if (
             reward_final_raw
             > 0
         ):
 
-            reward_usd_estimado = (
+            reward_usd = (
                 calcular_reward_usd(
                     reward_final_raw,
                     eth_usd
@@ -1729,42 +1788,50 @@ def processar_corrida(
                 w3,
                 strategy,
                 executor,
-                reward_usd_estimado,
+                reward_usd,
                 eth_usd
             )
         )
 
-        # ====================================================
+        # ----------------------------------------------------
         # VENCEU
-        # ====================================================
+        # ----------------------------------------------------
 
         if (
             resultado["status"]
             == "VENCEU"
         ):
 
-            registrar_vitoria()
+            with lock:
+
+                painel[
+                    "corridas_vencidas"
+                ] += 1
+
+                painel[
+                    "reverts_consecutivos"
+                ] = 0
 
             gas_real = (
                 resultado["gas"]
             )
 
-            # O custo efetivo da transação
-            # já está refletido em gas_real.
+            # A taxa efetivamente paga pela TX
+            # já está em gas_real.
             #
-            # Não descontamos a gorjeta novamente.
+            # Não descontar tip novamente.
 
             lucro_real = (
-                reward_usd_estimado
+                reward_usd
                 - gas_real
             )
 
-            fundo_operacional = (
+            fundo = (
                 lucro_real
                 * PERCENTUAL_FUNDO_OPERACIONAL
             )
 
-            lucro_livre = (
+            livre = (
                 lucro_real
                 * PERCENTUAL_LUCRO_LIVRE
             )
@@ -1773,46 +1840,36 @@ def processar_corrida(
 
                 painel[
                     "lucro_bruto_usd"
-                ] += (
-                    reward_usd_estimado
-                )
+                ] += reward_usd
 
                 painel[
                     "gas_total_usd"
-                ] += (
-                    gas_real
-                )
+                ] += gas_real
 
                 painel[
                     "gorjeta_total_usd"
-                ] += (
-                    resultado["tip"]
-                )
+                ] += resultado[
+                    "tip"
+                ]
 
                 painel[
                     "lucro_liquido_usd"
-                ] += (
-                    lucro_real
-                )
+                ] += lucro_real
 
                 painel[
                     "fundo_operacional_usd"
-                ] += (
-                    fundo_operacional
-                )
+                ] += fundo
 
                 painel[
                     "lucro_livre_usd"
-                ] += (
-                    lucro_livre
-                )
+                ] += livre
 
             adicionar_operacao(
                 "VENCEU",
                 cofre,
                 bloco,
                 reward=
-                    reward_usd_estimado,
+                    reward_usd,
                 gas=
                     gas_real,
                 tip=
@@ -1828,38 +1885,55 @@ def processar_corrida(
             log(
                 "🏆 CORRIDA VENCIDA | "
                 f"{cofre['name']} | "
-                f"líquido=${lucro_real:.4f} | "
-                f"30%=${fundo_operacional:.4f} | "
-                f"70%=${lucro_livre:.4f}"
+                f"net=${lucro_real:.4f} | "
+                f"30%=${fundo:.4f} | "
+                f"70%=${livre:.4f}"
             )
 
             return
 
-        # ====================================================
+        # ----------------------------------------------------
         # REVERT
-        # ====================================================
+        # ----------------------------------------------------
 
         if (
             resultado["status"]
             == "REVERT"
         ):
 
-            registrar_revert()
-
             with lock:
 
                 painel[
+                    "corridas_revertidas"
+                ] += 1
+
+                painel[
+                    "reverts_consecutivos"
+                ] += 1
+
+                painel[
                     "perda_diaria_usd"
-                ] += (
-                    resultado["gas"]
-                )
+                ] += resultado[
+                    "gas"
+                ]
+
+                if (
+                    painel[
+                        "reverts_consecutivos"
+                    ]
+                    >= MAX_REVERTS_CONSECUTIVOS
+                ):
+
+                    painel[
+                        "circuit_breaker"
+                    ] = True
 
             adicionar_operacao(
                 "REVERTIDO",
                 cofre,
                 bloco,
                 reward=
-                    reward_usd_estimado,
+                    reward_usd,
                 gas=
                     resultado["gas"],
                 tip=
@@ -1872,9 +1946,9 @@ def processar_corrida(
 
             return
 
-        # ====================================================
+        # ----------------------------------------------------
         # PENDENTE
-        # ====================================================
+        # ----------------------------------------------------
 
         if (
             resultado["status"]
@@ -1892,7 +1966,7 @@ def processar_corrida(
                 cofre,
                 bloco,
                 reward=
-                    reward_usd_estimado,
+                    reward_usd,
                 gas=
                     resultado["gas"],
                 tip=
@@ -1905,52 +1979,27 @@ def processar_corrida(
 
             return
 
-        # ====================================================
-        # ERRO
-        # ====================================================
+        # ----------------------------------------------------
+        # OUTRO ERRO
+        # ----------------------------------------------------
 
         adicionar_operacao(
             "ERRO",
             cofre,
             bloco,
             reward=
-                reward_usd_estimado,
+                reward_usd,
             motivo=
                 resultado["erro"]
         )
 
     except Exception as e:
 
-        adicionar_operacao(
-            "ERRO",
-            cofre,
-            bloco,
-            motivo=
-                str(e)[:250]
-        )
-
         log(
-            "⚠️ Erro processando "
+            "⚠️ Erro no cofre "
             f"{cofre.get('name')}: "
             f"{str(e)[:250]}"
         )
-
-    finally:
-
-        duracao = (
-            time.perf_counter()
-            - inicio
-        )
-
-        if (
-            duracao > 1.0
-        ):
-
-            log(
-                "🐌 COFRE LENTO | "
-                f"{cofre.get('name')} | "
-                f"{duracao:.2f}s"
-            )
 
 
 # ============================================================
@@ -1973,10 +2022,6 @@ def gerar_html():
         "operacoes"
     ][:50]:
 
-        resultado = (
-            op["resultado"]
-        )
-
         emoji = {
 
             "VENCEU":
@@ -1998,51 +2043,27 @@ def gerar_html():
                 "❌"
 
         }.get(
-            resultado,
+            op["resultado"],
             "•"
         )
 
         linhas += f"""
 <tr>
-
+<td>{op["hora"]}</td>
+<td>{op["bloco"]}</td>
+<td>{op["cofre"]}</td>
+<td>{emoji} {op["resultado"]}</td>
+<td>US$ {op["lucro"]:.4f}</td>
 <td>
-{op["hora"]}
+Gas: ${op["gas"]:.4f}<br>
+Tip: ${op["tip"]:.4f}
 </td>
-
-<td>
-{op["bloco"]}
-</td>
-
-<td>
-{op["cofre"]}
-</td>
-
-<td>
-{emoji} {resultado}
-</td>
-
-<td>
-US$ {op["lucro"]:.4f}
-</td>
-
-<td>
-Gas:
-${op["gas"]:.4f}
-<br>
-Tip:
-${op["tip"]:.4f}
-</td>
-
-<td>
-{op["motivo"]}
-</td>
-
+<td>{op["motivo"]}</td>
 </tr>
 """
 
     return f"""
 <!DOCTYPE html>
-
 <html lang="pt-BR">
 
 <head>
@@ -2059,124 +2080,116 @@ http-equiv="refresh"
 content="5"
 >
 
-<title>
-Base M2M Arena
-</title>
+<title>Base M2M Arena</title>
 
 <style>
 
 * {{
-    box-sizing:border-box;
+box-sizing:border-box;
 }}
 
 body {{
-    margin:0;
-    padding:18px;
-    background:#070b12;
-    color:#f8fafc;
-    font-family:
-        Arial,
-        sans-serif;
-}}
-
-h1 {{
-    margin:0;
+margin:0;
+padding:18px;
+background:#070b12;
+color:#f8fafc;
+font-family:Arial,sans-serif;
 }}
 
 .header {{
-    display:flex;
-    justify-content:space-between;
-    align-items:center;
-    gap:20px;
+display:flex;
+justify-content:space-between;
+align-items:center;
+gap:20px;
+}}
+
+h1 {{
+margin:0;
 }}
 
 .status {{
-    background:#15803d;
-    padding:9px 16px;
-    border-radius:30px;
-    font-weight:bold;
+background:#15803d;
+padding:9px 16px;
+border-radius:30px;
+font-weight:bold;
 }}
 
 .sub {{
-    color:#94a3b8;
-    margin-top:7px;
+color:#94a3b8;
+margin-top:7px;
 }}
 
 .grid {{
-    display:grid;
-    grid-template-columns:
-        repeat(
-            auto-fit,
-            minmax(210px,1fr)
-        );
-    gap:12px;
-    margin-top:20px;
+display:grid;
+grid-template-columns:
+repeat(auto-fit,minmax(210px,1fr));
+gap:12px;
+margin-top:20px;
 }}
 
 .card {{
-    background:#111827;
-    border:1px solid #273449;
-    border-radius:15px;
-    padding:16px;
+background:#111827;
+border:1px solid #273449;
+border-radius:15px;
+padding:16px;
 }}
 
 .card h3 {{
-    color:#cbd5e1;
-    font-size:12px;
-    margin:0 0 10px;
+color:#cbd5e1;
+font-size:12px;
+margin:0 0 10px;
 }}
 
 .big {{
-    font-size:27px;
-    font-weight:bold;
+font-size:27px;
+font-weight:bold;
 }}
 
 .green {{
-    color:#22c55e;
+color:#22c55e;
 }}
 
 .yellow {{
-    color:#facc15;
+color:#facc15;
 }}
 
 .red {{
-    color:#ef4444;
+color:#ef4444;
 }}
 
 .blue {{
-    color:#38bdf8;
+color:#38bdf8;
 }}
 
 .gray {{
-    color:#94a3b8;
+color:#94a3b8;
 }}
 
 .panel {{
-    margin-top:15px;
-    background:#111827;
-    border:1px solid #273449;
-    border-radius:15px;
-    padding:16px;
-    overflow:auto;
+margin-top:15px;
+background:#111827;
+border:1px solid #273449;
+border-radius:15px;
+padding:16px;
+overflow:auto;
 }}
 
 table {{
-    width:100%;
-    border-collapse:collapse;
-    margin-top:12px;
+width:100%;
+border-collapse:collapse;
+margin-top:12px;
 }}
 
-th,
-td {{
-    padding:9px;
-    border-bottom:1px solid #273449;
-    text-align:left;
-    font-size:11px;
-    vertical-align:top;
+th,td {{
+padding:9px;
+border-bottom:1px solid #273449;
+text-align:left;
+font-size:11px;
+vertical-align:top;
 }}
 
 th {{
-    color:#94a3b8;
+color:#94a3b8;
 }}
 
 </style>
@@ -2189,9 +2202,7 @@ th {{
 
 <div>
 
-<h1>
-⚡ Base M2M Arena
-</h1>
+<h1>⚡ Base M2M Arena</h1>
 
 <div class="sub">
 
@@ -2227,17 +2238,13 @@ CORRIDAS VENCIDAS
 </div>
 
 <div>
-
 Lucro líquido:
 US$ {dados["lucro_liquido_usd"]:.4f}
-
 </div>
 
 <div class="gray">
-
 70% Livre:
 US$ {dados["lucro_livre_usd"]:.4f}
-
 </div>
 
 </div>
@@ -2257,7 +2264,8 @@ US$ {dados["fundo_operacional_usd"]:.4f}
 
 <div>
 
-R$ {
+R$
+{
     usd_para_brl(
         dados[
             "fundo_operacional_usd"
@@ -2269,7 +2277,7 @@ R$ {
 
 <div class="gray">
 
-Render • Kicknode • APIs • IAs • infraestrutura • melhorias
+Render • Kicknode • APIs • IAs • Infraestrutura • Melhorias
 
 </div>
 
@@ -2289,17 +2297,13 @@ CONCORRENTE / REVERTIDO
 </div>
 
 <div>
-
 Perdidas:
 {dados["corridas_perdidas"]}
-
 </div>
 
 <div>
-
 Pendentes:
 {dados["corridas_pendentes"]}
-
 </div>
 
 </div>
@@ -2318,17 +2322,13 @@ ALVOS NA FAIXA BLINDADA
 </div>
 
 <div>
-
 Tentativas:
 {dados["corridas_tentadas"]}
-
 </div>
 
 <div>
-
 Sem margem:
 {dados["corridas_sem_margem"]}
-
 </div>
 
 </div>
@@ -2348,13 +2348,6 @@ VELOCIDADE DE VARREDURA
 
 <div>
 cofres/segundo
-</div>
-
-<div class="gray">
-
-Ciclo:
-{dados["cofres_ciclo"]}
-
 </div>
 
 </div>
@@ -2379,7 +2372,6 @@ reverts consecutivos
 <div class="gray">
 
 Circuit breaker:
-
 {
     "ACIONADO"
     if dados["circuit_breaker"]
@@ -2411,13 +2403,13 @@ Gorjeta:
 
 <br>
 
-Gas:
-custo real separado
+Fundo operacional:
+30%
 
 <br>
 
-Lucro:
-30% Fundo Operacional + 70% Livre
+Lucro livre:
+70%
 
 </div>
 
@@ -2427,33 +2419,13 @@ Lucro:
 
 <tr>
 
-<th>
-HORA
-</th>
-
-<th>
-BLOCO
-</th>
-
-<th>
-COFRE
-</th>
-
-<th>
-RESULTADO
-</th>
-
-<th>
-LUCRO
-</th>
-
-<th>
-GAS / TIP
-</th>
-
-<th>
-MOTIVO
-</th>
+<th>HORA</th>
+<th>BLOCO</th>
+<th>COFRE</th>
+<th>RESULTADO</th>
+<th>LUCRO</th>
+<th>GAS / TIP</th>
+<th>MOTIVO</th>
 
 </tr>
 
@@ -2484,7 +2456,6 @@ MOTIVO
 
 </div>
 
-
 </body>
 
 </html>
@@ -2492,7 +2463,7 @@ MOTIVO
 
 
 # ============================================================
-# HTTP SERVER
+# SERVIDOR
 # ============================================================
 
 class PainelHandler(
@@ -2570,7 +2541,7 @@ def iniciar_painel():
 
 
 # ============================================================
-# MOTOR
+# MOTOR PRINCIPAL
 # ============================================================
 
 def executar_motor():
@@ -2629,7 +2600,7 @@ def executar_motor():
         )
 
     log(
-        f"⛓️ Chain ID confirmado: "
+        "⛓️ Chain ID confirmado: "
         f"{chain_id}"
     )
 
@@ -2680,17 +2651,28 @@ def executar_motor():
     ).start()
 
     # --------------------------------------------------------
-    # COFRES
+    # BEEFY
     # --------------------------------------------------------
 
     cofres = (
         carregar_cofres_base()
     )
 
+    # --------------------------------------------------------
+    # NÃO SEGUE PARA REAL SE NÃO HOUVER COFRES
+    # --------------------------------------------------------
+
     if not cofres:
 
+        with lock:
+
+            painel[
+                "status"
+            ] = "ERRO BEEFY"
+
         raise RuntimeError(
-            "Nenhum cofre Base encontrado."
+            "Nenhum cofre Base foi carregado. "
+            "Motor interrompido antes de qualquer TX."
         )
 
     with lock:
@@ -2700,19 +2682,15 @@ def executar_motor():
         ] = len(cofres)
 
     log(
-        f"🔎 Monitorando "
-        f"{len(cofres)} cofres."
+        "🟢 MOTOR LIBERADO | "
+        f"{len(cofres)} cofres Base"
     )
-
-    # --------------------------------------------------------
-    # ÍNDICE ROUND-ROBIN
-    # --------------------------------------------------------
-
-    indice = 0
 
     # --------------------------------------------------------
     # LOOP
     # --------------------------------------------------------
+
+    indice = 0
 
     while True:
 
@@ -2722,17 +2700,17 @@ def executar_motor():
 
         try:
 
-            # ================================================
-            # CIRCUIT BREAKER
-            # ================================================
-
             with lock:
 
-                bloqueado = (
-                    painel[
-                        "circuit_breaker"
-                    ]
-                )
+                if painel[
+                    "circuit_breaker"
+                ]:
+
+                    bloqueado = True
+
+                else:
+
+                    bloqueado = False
 
             if bloqueado:
 
@@ -2746,10 +2724,6 @@ def executar_motor():
 
                 continue
 
-            # ================================================
-            # BLOCO
-            # ================================================
-
             bloco = (
                 w3.eth.block_number
             )
@@ -2760,17 +2734,9 @@ def executar_motor():
                     "bloco_atual"
                 ] = bloco
 
-            # ================================================
-            # ETH
-            # ================================================
-
             eth_usd = (
                 obter_preco_eth()
             )
-
-            # ================================================
-            # LOTE
-            # ================================================
 
             quantidade = min(
                 LIMITE_COFRES_POR_CICLO,
@@ -2783,15 +2749,11 @@ def executar_motor():
                 quantidade
             ):
 
-                cofre = (
+                lote.append(
                     cofres[
                         indice
                         % len(cofres)
                     ]
-                )
-
-                lote.append(
-                    cofre
                 )
 
                 indice += 1
@@ -2801,10 +2763,6 @@ def executar_motor():
                 painel[
                     "cofres_ciclo"
                 ] = len(lote)
-
-            # ================================================
-            # PROCESSAMENTO
-            # ================================================
 
             processamento_inicio = (
                 time.perf_counter()
@@ -2820,24 +2778,16 @@ def executar_motor():
 
                     break
 
-                strategy_address = (
-                    cofre[
-                        "strategy"
-                    ]
-                )
-
                 try:
 
                     strategy = (
                         obter_strategy(
                             w3,
-                            strategy_address
+                            cofre[
+                                "strategy"
+                            ]
                         )
                     )
-
-                    # ----------------------------------------
-                    # LEITURA RÁPIDA
-                    # ----------------------------------------
 
                     pausado = (
                         strategy.functions
@@ -2855,17 +2805,17 @@ def executar_motor():
                         .call()
                     )
 
-                    # ----------------------------------------
-                    # NÃO REPETIR MESMO ESTADO
-                    # ----------------------------------------
-
                     chave = (
-                        strategy_address
+                        cofre[
+                            "strategy"
+                        ]
                     )
 
                     estado_anterior = (
                         cofres_auditados_estado
-                        .get(chave)
+                        .get(
+                            chave
+                        )
                     )
 
                     if (
@@ -2875,43 +2825,32 @@ def executar_motor():
 
                         continue
 
-                    # ----------------------------------------
-                    # REWARD
-                    # ----------------------------------------
-
                     reward_raw = (
                         strategy.functions
                         .callReward()
                         .call()
                     )
 
-                    # Guarda o estado somente
-                    # depois de termos lido o reward.
-
                     cofres_auditados_estado[
                         chave
                     ] = last_harvest
 
-                    reward_usd_estimado = (
+                    reward_usd = (
                         calcular_reward_usd(
                             reward_raw,
                             eth_usd
                         )
                     )
 
-                    # ----------------------------------------
-                    # FILTRO ECONÔMICO
-                    # ----------------------------------------
-
                     if (
-                        reward_usd_estimado
+                        reward_usd
                         < MARGEM_MINIMA_LUCRO_USD
                     ):
 
                         continue
 
                     if (
-                        reward_usd_estimado
+                        reward_usd
                         >
                         TETO_ATAQUE_LUCRO_USD
                         * 1.15
@@ -2919,21 +2858,20 @@ def executar_motor():
 
                         continue
 
-                    # ----------------------------------------
-                    # PROCESSA
-                    # ----------------------------------------
-
                     processar_corrida(
-                        w3=w3,
-                        cofre=cofre,
-                        executor=executor,
-                        eth_usd=eth_usd,
-                        bloco=bloco
+                        w3,
+                        cofre,
+                        executor,
+                        eth_usd,
+                        bloco
                     )
 
-                    # ----------------------------------------
-                    # INTERVALO
-                    # ----------------------------------------
+                    # O intervalo fica apenas
+                    # depois de uma oportunidade
+                    # realmente processada.
+                    #
+                    # Não colocamos 1 segundo
+                    # entre todos os cofres.
 
                     if (
                         INTERVALO_ENTRE_OPS_SEG
@@ -2946,9 +2884,6 @@ def executar_motor():
 
                 except Exception as e:
 
-                    # Não derruba o motor inteiro
-                    # por causa de um cofre.
-
                     log(
                         "⚠️ Falha cofre "
                         f"{cofre.get('name')}: "
@@ -2956,10 +2891,6 @@ def executar_motor():
                     )
 
                     continue
-
-            # ================================================
-            # VELOCIDADE
-            # ================================================
 
             duracao = (
                 time.perf_counter()
@@ -2979,20 +2910,16 @@ def executar_motor():
                         "velocidade"
                     ] = velocidade
 
-            # ================================================
-            # LIMITE DE PERDA
-            # ================================================
+            # ------------------------------------------------
+            # LIMITE DIÁRIO
+            # ------------------------------------------------
 
             with lock:
 
-                perda = (
+                if (
                     painel[
                         "perda_diaria_usd"
                     ]
-                )
-
-                if (
-                    perda
                     >= MAX_PERDA_DIARIA_USD
                 ):
 
@@ -3009,10 +2936,6 @@ def executar_motor():
                         "DIÁRIA ATINGIDO."
                     )
 
-            # ================================================
-            # PAUSA CICLO
-            # ================================================
-
             if (
                 PAUSA_ENTRE_CICLOS_SEG
                 > 0
@@ -3025,7 +2948,7 @@ def executar_motor():
         except Exception as e:
 
             log(
-                "🔴 ERRO NO MOTOR: "
+                "🔴 ERRO MOTOR: "
                 f"{str(e)[:300]}"
             )
 
