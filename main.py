@@ -13,7 +13,8 @@ from web3 import Web3
 
 
 # ============================================================
-# BASE ARBITRAGE SIMULATOR V3 (COM LOOP DE TRANSAÇÃO)
+# ROBÔ 1 — BASE ARBITRAGE SIMULATOR V4 (4 ESTRUTURAS)
+# UNISWAP V3 • AERODROME SLIPSTREAM • PANCAKESWAP V3 • UNISWAP V4
 # SIMULAÇÃO DE EXECUÇÃO — ZERO TRANSAÇÕES REAIS POR PADRÃO
 # ============================================================
 
@@ -29,6 +30,10 @@ SIMULACAO_EXECUCAO = True
 INTERVALO_LOOP_TX_SEG = max(
     0.5,
     float(os.getenv("INTERVALO_LOOP_TX_SEG", "2.0")),
+)
+HEARTBEAT_TX_A_CADA_CICLOS = max(
+    1,
+    int(os.getenv("HEARTBEAT_TX_A_CADA_CICLOS", "5")),
 )
 
 assert EXECUTAR_TX is False
@@ -118,7 +123,7 @@ SPREAD_MINIMO_PCT = float(
 MAX_GAS_UNITS = int(
     os.getenv(
         "MAX_GAS_UNITS",
-        "300000",
+        "350000",
     )
 )
 
@@ -155,22 +160,22 @@ MAX_HISTORICO = int(
 
 ARQUIVO_JSONL = os.getenv(
     "ARQUIVO_JSONL",
-    "base_simulacao_oportunidades.jsonl",
+    "base_robo1_v4_oportunidades.jsonl",
 ).strip()
 
 ARQUIVO_CSV = os.getenv(
     "ARQUIVO_CSV",
-    "base_simulacao_oportunidades.csv",
+    "base_robo1_v4_oportunidades.csv",
 ).strip()
 
 ARQUIVO_RESUMO = os.getenv(
     "ARQUIVO_RESUMO",
-    "base_simulacao_resumo.json",
+    "base_robo1_v4_resumo.json",
 ).strip()
 
 
 # ============================================================
-# ENDEREÇOS BASE
+# ENDEREÇOS BASE MAINNET (CHAIN ID 8453)
 # ============================================================
 
 WETH = Web3.to_checksum_address(
@@ -185,9 +190,13 @@ CBBTC = Web3.to_checksum_address(
     "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"
 )
 
+ZERO_ADDRESS = Web3.to_checksum_address(
+    "0x0000000000000000000000000000000000000000"
+)
+
 
 # ============================================================
-# UNISWAP V3
+# 1. UNISWAP V3
 # ============================================================
 
 UNISWAP_V3_FACTORY = Web3.to_checksum_address(
@@ -198,25 +207,82 @@ UNISWAP_QUOTER_V2 = Web3.to_checksum_address(
     "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
 )
 
+UNISWAP_FEES = [100, 500, 3000, 10000]
+
 
 # ============================================================
-# AERODROME
+# 2. AERODROME SLIPSTREAM (CONCENTRATED LIQUIDITY)
 # ============================================================
 
-AERO_ROUTER = Web3.to_checksum_address(
-    "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43"
+SLIPSTREAM_FACTORY = Web3.to_checksum_address(
+    os.getenv(
+        "SLIPSTREAM_FACTORY",
+        "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A",
+    ).strip()
 )
 
-AERO_FACTORY = Web3.to_checksum_address(
-    "0x420DD381b31aEf6683db6B902084cB0FFECe40Da"
+SLIPSTREAM_QUOTER_V2 = Web3.to_checksum_address(
+    os.getenv(
+        "SLIPSTREAM_QUOTER_V2",
+        "0x2956356d9492a1016342eb15ee82b7108e3e7247",
+    ).strip()
 )
+
+SLIPSTREAM_TICK_SPACINGS = [1, 10, 50, 100, 200, 2000]
+
+
+# ============================================================
+# 3. PANCAKESWAP V3
+# ============================================================
+
+PANCAKE_V3_FACTORY = Web3.to_checksum_address(
+    os.getenv(
+        "PANCAKE_V3_FACTORY",
+        "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865",
+    ).strip()
+)
+
+PANCAKE_QUOTER_V2 = Web3.to_checksum_address(
+    os.getenv(
+        "PANCAKE_QUOTER_V2",
+        "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
+    ).strip()
+)
+
+PANCAKE_FEES = [100, 500, 2500, 10000]
+
+
+# ============================================================
+# 4. UNISWAP V4 (POOL MANAGER + QUOTER V4)
+# ============================================================
+
+UNISWAP_V4_POOL_MANAGER = Web3.to_checksum_address(
+    os.getenv(
+        "UNISWAP_V4_POOL_MANAGER",
+        "0x498581fF718922c3f8e6A244956aF099B2652b2b",
+    ).strip()
+)
+
+UNISWAP_V4_QUOTER = Web3.to_checksum_address(
+    os.getenv(
+        "UNISWAP_V4_QUOTER",
+        "0x0d5e0F971ED27FBfF6c2837BF31316121532048D",
+    ).strip()
+)
+
+UNISWAP_V4_CANDIDATOS = [
+    (100, 1, ZERO_ADDRESS),
+    (500, 10, ZERO_ADDRESS),
+    (3000, 60, ZERO_ADDRESS),
+    (10000, 200, ZERO_ADDRESS),
+]
 
 
 # ============================================================
 # ABIs
 # ============================================================
 
-ABI_UNISWAP_FACTORY = [
+ABI_V3_FACTORY = [
     {
         "inputs": [
             {"internalType": "address", "name": "tokenA", "type": "address"},
@@ -230,8 +296,7 @@ ABI_UNISWAP_FACTORY = [
     }
 ]
 
-
-ABI_UNISWAP_QUOTER = [
+ABI_V3_QUOTER_V2 = [
     {
         "inputs": [
             {
@@ -259,28 +324,80 @@ ABI_UNISWAP_QUOTER = [
     }
 ]
 
-
-ABI_AERO_ROUTER = [
+ABI_SLIPSTREAM_FACTORY = [
     {
         "inputs": [
-            {"internalType": "uint256", "name": "amountIn", "type": "uint256"},
+            {"internalType": "address", "name": "tokenA", "type": "address"},
+            {"internalType": "address", "name": "tokenB", "type": "address"},
+            {"internalType": "int24", "name": "tickSpacing", "type": "int24"},
+        ],
+        "name": "getPool",
+        "outputs": [{"internalType": "address", "name": "pool", "type": "address"}],
+        "stateMutability": "view",
+        "type": "function",
+    }
+]
+
+ABI_SLIPSTREAM_QUOTER_V2 = [
+    {
+        "inputs": [
             {
                 "components": [
-                    {"internalType": "address", "name": "from", "type": "address"},
-                    {"internalType": "address", "name": "to", "type": "address"},
-                    {"internalType": "bool", "name": "stable", "type": "bool"},
-                    {"internalType": "address", "name": "factory", "type": "address"},
+                    {"internalType": "address", "name": "tokenIn", "type": "address"},
+                    {"internalType": "address", "name": "tokenOut", "type": "address"},
+                    {"internalType": "uint256", "name": "amountIn", "type": "uint256"},
+                    {"internalType": "int24", "name": "tickSpacing", "type": "int24"},
+                    {"internalType": "uint160", "name": "sqrtPriceLimitX96", "type": "uint160"},
                 ],
-                "internalType": "struct IRouter.Route[]",
-                "name": "routes",
-                "type": "tuple[]",
-            },
+                "internalType": "struct IQuoterV2.QuoteExactInputSingleParams",
+                "name": "params",
+                "type": "tuple",
+            }
         ],
-        "name": "getAmountsOut",
+        "name": "quoteExactInputSingle",
         "outputs": [
-            {"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}
+            {"internalType": "uint256", "name": "amountOut", "type": "uint256"},
+            {"internalType": "uint160", "name": "sqrtPriceX96After", "type": "uint160"},
+            {"internalType": "uint32", "name": "initializedTicksCrossed", "type": "uint32"},
+            {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"},
         ],
-        "stateMutability": "view",
+        "stateMutability": "nonpayable",
+        "type": "function",
+    }
+]
+
+ABI_V4_QUOTER = [
+    {
+        "inputs": [
+            {
+                "components": [
+                    {
+                        "components": [
+                            {"internalType": "address", "name": "currency0", "type": "address"},
+                            {"internalType": "address", "name": "currency1", "type": "address"},
+                            {"internalType": "uint24", "name": "fee", "type": "uint24"},
+                            {"internalType": "int24", "name": "tickSpacing", "type": "int24"},
+                            {"internalType": "address", "name": "hooks", "type": "address"},
+                        ],
+                        "internalType": "struct PoolKey",
+                        "name": "poolKey",
+                        "type": "tuple",
+                    },
+                    {"internalType": "bool", "name": "zeroForOne", "type": "bool"},
+                    {"internalType": "uint128", "name": "exactAmount", "type": "uint128"},
+                    {"internalType": "bytes", "name": "hookData", "type": "bytes"},
+                ],
+                "internalType": "struct IV4Quoter.QuoteExactSingleParams",
+                "name": "params",
+                "type": "tuple",
+            }
+        ],
+        "name": "quoteExactInputSingle",
+        "outputs": [
+            {"internalType": "uint256", "name": "amountOut", "type": "uint256"},
+            {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"},
+        ],
+        "stateMutability": "nonpayable",
         "type": "function",
     }
 ]
@@ -297,10 +414,9 @@ w3 = None
 lock_estado = threading.RLock()
 lock_disco = threading.Lock()
 
-cache_eth = {
-    "usd": 0.0,
-    "timestamp": 0.0,
-}
+cache_eth = {"usd": 0.0, "timestamp": 0.0}
+cache_pools_v3 = {}
+cache_pools_slipstream = {}
 
 tokens = {
     "USDC": {"address": USDC, "decimals": 6},
@@ -313,16 +429,19 @@ rotas = [
     {"nome": "USDC-cbBTC-USDC", "meio": "cbBTC"},
 ]
 
-UNISWAP_FEES = [100, 500, 3000, 10000]
-AERO_POOL_TYPES = [False, True]
-
 oportunidades_ativas = {}
 historico = []
 fila_transacoes = []
 historico_transacoes = []
 
 painel = {
-    "modo": "SIMULAÇÃO DE EXECUÇÃO — ZERO TRANSAÇÕES",
+    "modo": "ROBÔ 1 • SIMULAÇÃO 4 ESTRUTURAS — ZERO TRANSAÇÕES",
+    "estruturas": [
+        "Uniswap V3",
+        "Aerodrome Slipstream",
+        "PancakeSwap V3",
+        "Uniswap V4",
+    ],
     "status": "Inicializando...",
     "rpc": RPC_BASE,
     "chain_id": CHAIN_ID,
@@ -465,50 +584,44 @@ def obter_eth_usd():
 
 
 # ============================================================
-# UNISWAP POOL
+# 1 & 3. QUOTES V3 (UNISWAP V3 E PANCAKESWAP V3)
 # ============================================================
 
-def obter_pool_uniswap(token_a, token_b, fee):
-    factory = obter_contrato(
-        UNISWAP_V3_FACTORY,
-        ABI_UNISWAP_FACTORY,
-    )
+def obter_pool_v3(estrutura, factory_addr, token_a, token_b, fee):
+    chave = (estrutura, token_a, token_b, int(fee))
+    if chave in cache_pools_v3:
+        return cache_pools_v3[chave]
 
+    factory = obter_contrato(factory_addr, ABI_V3_FACTORY)
     try:
         pool = factory.functions.getPool(
             tokens[token_a]["address"],
             tokens[token_b]["address"],
             int(fee),
         ).call()
-
         pool = Web3.to_checksum_address(pool)
-        zero = Web3.to_checksum_address(
-            "0x0000000000000000000000000000000000000000"
-        )
-
-        if pool == zero:
-            return None
-
-        return pool
-
+        resultado = None if pool == ZERO_ADDRESS else pool
+        cache_pools_v3[chave] = resultado
+        return resultado
     except Exception:
+        cache_pools_v3[chave] = None
         return None
 
 
-# ============================================================
-# QUOTE UNISWAP
-# ============================================================
-
-def quote_uniswap_v3(token_in, token_out, amount_in):
-    quoter = obter_contrato(
-        UNISWAP_QUOTER_V2,
-        ABI_UNISWAP_QUOTER,
-    )
-
+def quote_v3_generico(
+    estrutura,
+    factory_addr,
+    quoter_addr,
+    fees,
+    token_in,
+    token_out,
+    amount_in,
+):
+    quoter = obter_contrato(quoter_addr, ABI_V3_QUOTER_V2)
     melhores = []
 
-    for fee in UNISWAP_FEES:
-        pool = obter_pool_uniswap(token_in, token_out, fee)
+    for fee in fees:
+        pool = obter_pool_v3(estrutura, factory_addr, token_in, token_out, fee)
         if not pool:
             continue
 
@@ -520,13 +633,7 @@ def quote_uniswap_v3(token_in, token_out, amount_in):
                 int(fee),
                 0,
             )
-
-            resultado = (
-                quoter.functions
-                .quoteExactInputSingle(params)
-                .call()
-            )
-
+            resultado = quoter.functions.quoteExactInputSingle(params).call()
             amount_out = int(resultado[0])
             gas_estimate = int(resultado[3])
 
@@ -534,13 +641,12 @@ def quote_uniswap_v3(token_in, token_out, amount_in):
                 continue
 
             melhores.append({
-                "dex": "UniswapV3",
+                "dex": estrutura,
                 "fee": int(fee),
                 "pool": pool,
                 "amount_out": amount_out,
-                "gas_quote": gas_estimate,
+                "gas_quote": gas_estimate if gas_estimate > 0 else 110000,
             })
-
         except Exception:
             continue
 
@@ -550,54 +656,86 @@ def quote_uniswap_v3(token_in, token_out, amount_in):
     return max(melhores, key=lambda item: item["amount_out"])
 
 
-# ============================================================
-# QUOTE AERODROME
-# ============================================================
-
-def quote_aerodrome(token_in, token_out, amount_in):
-    router = obter_contrato(
-        AERO_ROUTER,
-        ABI_AERO_ROUTER,
+def quote_uniswap_v3(token_in, token_out, amount_in):
+    return quote_v3_generico(
+        "UniswapV3",
+        UNISWAP_V3_FACTORY,
+        UNISWAP_QUOTER_V2,
+        UNISWAP_FEES,
+        token_in,
+        token_out,
+        amount_in,
     )
 
+
+def quote_pancake_v3(token_in, token_out, amount_in):
+    return quote_v3_generico(
+        "PancakeSwapV3",
+        PANCAKE_V3_FACTORY,
+        PANCAKE_QUOTER_V2,
+        PANCAKE_FEES,
+        token_in,
+        token_out,
+        amount_in,
+    )
+
+
+# ============================================================
+# 2. QUOTE AERODROME SLIPSTREAM
+# ============================================================
+
+def obter_pool_slipstream(token_a, token_b, tick_spacing):
+    chave = (token_a, token_b, int(tick_spacing))
+    if chave in cache_pools_slipstream:
+        return cache_pools_slipstream[chave]
+
+    factory = obter_contrato(SLIPSTREAM_FACTORY, ABI_SLIPSTREAM_FACTORY)
+    try:
+        pool = factory.functions.getPool(
+            tokens[token_a]["address"],
+            tokens[token_b]["address"],
+            int(tick_spacing),
+        ).call()
+        pool = Web3.to_checksum_address(pool)
+        resultado = None if pool == ZERO_ADDRESS else pool
+        cache_pools_slipstream[chave] = resultado
+        return resultado
+    except Exception:
+        cache_pools_slipstream[chave] = None
+        return None
+
+
+def quote_aerodrome_slipstream(token_in, token_out, amount_in):
+    quoter = obter_contrato(SLIPSTREAM_QUOTER_V2, ABI_SLIPSTREAM_QUOTER_V2)
     melhores = []
 
-    for stable in AERO_POOL_TYPES:
-        route = [
-            {
-                "from": tokens[token_in]["address"],
-                "to": tokens[token_out]["address"],
-                "stable": bool(stable),
-                "factory": AERO_FACTORY,
-            }
-        ]
+    for tick_spacing in SLIPSTREAM_TICK_SPACINGS:
+        pool = obter_pool_slipstream(token_in, token_out, tick_spacing)
+        if not pool:
+            continue
 
         try:
-            amounts = (
-                router.functions
-                .getAmountsOut(int(amount_in), route)
-                .call()
+            params = (
+                tokens[token_in]["address"],
+                tokens[token_out]["address"],
+                int(amount_in),
+                int(tick_spacing),
+                0,
             )
-
-            if not amounts:
-                continue
-
-            amount_out = int(amounts[-1])
+            resultado = quoter.functions.quoteExactInputSingle(params).call()
+            amount_out = int(resultado[0])
+            gas_estimate = int(resultado[3])
 
             if amount_out <= 0:
                 continue
 
             melhores.append({
-                "dex": (
-                    "Aerodrome-Stable"
-                    if stable
-                    else "Aerodrome-Volatile"
-                ),
-                "stable": bool(stable),
+                "dex": "Aerodrome-Slipstream",
+                "tick_spacing": int(tick_spacing),
+                "pool": pool,
                 "amount_out": amount_out,
-                "gas_quote": 90000,
+                "gas_quote": gas_estimate if gas_estimate > 0 else 105000,
             })
-
         except Exception:
             continue
 
@@ -608,19 +746,81 @@ def quote_aerodrome(token_in, token_out, amount_in):
 
 
 # ============================================================
-# MELHORES QUOTES
+# 4. QUOTE UNISWAP V4
+# ============================================================
+
+def quote_uniswap_v4(token_in, token_out, amount_in):
+    if int(amount_in) <= 0 or int(amount_in) > (2**128 - 1):
+        return None
+
+    addr_in = tokens[token_in]["address"]
+    addr_out = tokens[token_out]["address"]
+
+    if addr_in.lower() < addr_out.lower():
+        currency0, currency1 = addr_in, addr_out
+        zero_for_one = True
+    else:
+        currency0, currency1 = addr_out, addr_in
+        zero_for_one = False
+
+    quoter = obter_contrato(UNISWAP_V4_QUOTER, ABI_V4_QUOTER)
+    melhores = []
+
+    for fee, tick_spacing, hooks in UNISWAP_V4_CANDIDATOS:
+        try:
+            pool_key = (
+                currency0,
+                currency1,
+                int(fee),
+                int(tick_spacing),
+                hooks,
+            )
+            params = (
+                pool_key,
+                bool(zero_for_one),
+                int(amount_in),
+                b"",
+            )
+            resultado = quoter.functions.quoteExactInputSingle(params).call()
+            amount_out = int(resultado[0])
+            gas_estimate = int(resultado[1])
+
+            if amount_out <= 0:
+                continue
+
+            melhores.append({
+                "dex": "UniswapV4",
+                "fee": int(fee),
+                "tick_spacing": int(tick_spacing),
+                "hooks": hooks,
+                "amount_out": amount_out,
+                "gas_quote": gas_estimate if gas_estimate > 0 else 95000,
+            })
+        except Exception:
+            continue
+
+    if not melhores:
+        return None
+
+    return max(melhores, key=lambda item: item["amount_out"])
+
+
+# ============================================================
+# MELHORES QUOTES NAS 4 ESTRUTURAS
 # ============================================================
 
 def melhores_quotes(token_in, token_out, amount_in):
     candidatos = []
 
-    uni = quote_uniswap_v3(token_in, token_out, amount_in)
-    if uni:
-        candidatos.append(uni)
-
-    aero = quote_aerodrome(token_in, token_out, amount_in)
-    if aero:
-        candidatos.append(aero)
+    for fn in (
+        quote_uniswap_v3,
+        quote_aerodrome_slipstream,
+        quote_pancake_v3,
+        quote_uniswap_v4,
+    ):
+        cotacao = fn(token_in, token_out, amount_in)
+        if cotacao:
+            candidatos.append(cotacao)
 
     return candidatos
 
@@ -650,8 +850,8 @@ def calcular_simulacao(
     ) * 100.0
 
     gas_units = (
-        int(primeira.get("gas_quote", 90000))
-        + int(segunda.get("gas_quote", 90000))
+        int(primeira.get("gas_quote", 100000))
+        + int(segunda.get("gas_quote", 100000))
     )
 
     gas_eth = (gas_units * int(gas_price_wei)) / 1e18
@@ -784,6 +984,33 @@ def fechar_oportunidade(chave, agora_ts, bloco, desapareceu):
 
 
 # ============================================================
+# LIMPEZA EM MEMÓRIA
+# ============================================================
+
+def limpar_memoria():
+    with lock_estado:
+        oportunidades_ativas.clear()
+        historico.clear()
+        fila_transacoes.clear()
+        historico_transacoes.clear()
+        painel["resumo"] = {
+            "quotes": 0,
+            "oportunidades": 0,
+            "viaveis": 0,
+            "persistentes": 0,
+            "desaparecidas": 0,
+            "lucro_teorico_usd": 0.0,
+            "melhor_lucro_usd": 0.0,
+            "duracao_media_ms": 0,
+            "duracao_mediana_ms": 0,
+            "tx_simuladas": 0,
+        }
+        painel["ultimas"] = []
+        painel["transacoes"] = []
+    print("🧹 Memória limpa com sucesso (oportunidades, histórico e transações zerados).", flush=True)
+
+
+# ============================================================
 # PAINEL
 # ============================================================
 
@@ -893,6 +1120,8 @@ def loop_transacoes():
             with lock_estado:
                 if fila_transacoes:
                     item = fila_transacoes.pop(0)
+                total_hist = len(historico_transacoes)
+                bloco_atual = painel.get("bloco", 0)
 
             if item:
                 print(
@@ -909,6 +1138,12 @@ def loop_transacoes():
                     del historico_transacoes[100:]
                     painel["resumo"]["tx_simuladas"] = len(historico_transacoes)
                     painel["transacoes"] = list(historico_transacoes[:50])
+            elif ciclo_tx % HEARTBEAT_TX_A_CADA_CICLOS == 0:
+                print(
+                    f"💓 [TX-LOOP #{ciclo_tx}] Ativo | Bloco #{bloco_atual} | "
+                    f"Fila vazia | TX simuladas: {total_hist}",
+                    flush=True,
+                )
 
             time.sleep(INTERVALO_LOOP_TX_SEG)
 
@@ -996,10 +1231,9 @@ def executar_scanner():
 
     print("")
     print("=" * 76)
-    print("🔭 BASE ARBITRAGE SIMULATOR V3 (COM LOOP DE TRANSAÇÃO)")
-    print("🧪 SIMULAÇÃO DE EXECUÇÃO")
-    print("🚫 ZERO TRANSAÇÕES REAIS")
-    print("🚫 ZERO PRIVATE KEY")
+    print("🔭 ROBÔ 1 — BASE ARBITRAGE SIMULATOR V4 (4 ESTRUTURAS)")
+    print("   Uniswap V3 • Aerodrome Slipstream • PancakeSwap V3 • Uniswap V4")
+    print("🧪 SIMULAÇÃO DE EXECUÇÃO • ZERO TRANSAÇÕES REAIS")
     print("=" * 76)
 
     eth_usd = obter_eth_usd()
@@ -1029,7 +1263,7 @@ def executar_scanner():
                 painel["bloco"] = bloco
                 painel["eth_usd"] = eth_usd
                 painel["ultima_atualizacao"] = iso_ms()
-                painel["status"] = f"Simulando Base | bloco #{bloco}"
+                painel["status"] = f"Robô 1 (4 estruturas) | bloco #{bloco}"
 
             vistas_neste_ciclo = set()
 
@@ -1090,7 +1324,7 @@ def executar_scanner():
                                     painel["resumo"]["quotes"] += 1
 
                                 print("")
-                                print("💡 NOVA SIMULAÇÃO")
+                                print("💡 NOVA SIMULAÇÃO (ROBÔ 1 — 4 ESTRUTURAS)")
                                 print(f"   Capital: ${capital:.2f}")
                                 print(f"   Rota: {nome_rota}")
                                 print(f"   {primeira['dex']} → {segunda['dex']}")
@@ -1146,7 +1380,7 @@ def executar_scanner():
                 resumo = painel["resumo"]
                 print("")
                 print("-" * 70)
-                print("📊 RESUMO DA SIMULAÇÃO")
+                print("📊 RESUMO DA SIMULAÇÃO — ROBÔ 1 (4 ESTRUTURAS)")
                 print(f"Quotes: {resumo['quotes']}")
                 print(f"Oportunidades: {resumo['oportunidades']}")
                 print(f"Viáveis: {resumo['viaveis']}")
@@ -1178,7 +1412,7 @@ HTML = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Base Arbitrage Simulator V3</title>
+<title>Robô 1 — Base Arbitrage Simulator V4</title>
 <style>
 body { margin:0; background:#090d16; color:#f3f4f6; font-family:Arial,sans-serif; }
 .wrap { max-width:1400px; margin:auto; padding:22px; }
@@ -1198,8 +1432,8 @@ th { color:#9ca3af; }
 </head>
 <body>
 <div class="wrap">
-<h1>🔭 Base Arbitrage Simulator V3</h1>
-<div class="label">SIMULAÇÃO DE EXECUÇÃO • ZERO TRANSAÇÕES • ZERO PRIVATE KEY</div>
+<h1>⚡ Robô 1 — Base Arbitrage Simulator V4 (4 Estruturas)</h1>
+<div class="label">Uniswap V3 • Aerodrome Slipstream • PancakeSwap V3 • Uniswap V4 • SIMULAÇÃO ZERO TRANSAÇÕES</div>
 <div class="status" id="status">Carregando...</div>
 
 <div class="grid">
@@ -1215,7 +1449,7 @@ th { color:#9ca3af; }
 </div>
 
 <div class="small">
-Oportunidade persistente = apareceu continuamente durante pelo menos 1 segundo.<br>
+Estruturas monitoradas na Base: Uniswap V3, Aerodrome Slipstream, PancakeSwap V3 e Uniswap V4.<br>
 "Desaparecida" significa apenas que o quote deixou de aparecer. Não prova captura por outro trader.
 </div>
 
@@ -1343,6 +1577,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"OK")
             return
 
+        if caminho == "/api/reset":
+            limpar_memoria()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b'{"status":"memoria_limpa"}')
+            return
+
         if caminho == "/api/status":
             with lock_estado:
                 dados = json.dumps(painel, ensure_ascii=False).encode("utf-8")
@@ -1383,7 +1626,7 @@ if __name__ == "__main__":
 
     print("")
     print("=" * 76)
-    print("🛡️ MODO SEGURO ATIVO")
+    print("🛡️ ROBÔ 1 (4 ESTRUTURAS) — MODO SEGURO ATIVO")
     print("Nenhuma transação será assinada.")
     print("Nenhuma transação será enviada.")
     print("Nenhuma private key será utilizada.")
