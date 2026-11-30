@@ -110,11 +110,11 @@ INTERVALO_ENTRE_OPS_SEG = float(
 )
 
 PAUSA_ENTRE_CICLOS_SEG = float(
-    os.getenv("PAUSA_ENTRE_CICLOS_SEG", "0.50")
+    os.getenv("PAUSA_ENTRE_CICLOS_SEG", "2.0")
 )
 
 INTERVALO_VARREDURA_SEG = float(
-    os.getenv("INTERVALO_VARREDURA_SEG", "0.0")
+    os.getenv("INTERVALO_VARREDURA_SEG", "0.25")
 )
 
 LIMITE_COFRES_POR_CICLO = int(
@@ -122,7 +122,7 @@ LIMITE_COFRES_POR_CICLO = int(
 )
 
 TIMEOUT_RPC_SEG = float(
-    os.getenv("TIMEOUT_RPC_SEG", "5.0")
+    os.getenv("TIMEOUT_RPC_SEG", "10.0")
 )
 
 TIMEOUT_TX_SEG = int(
