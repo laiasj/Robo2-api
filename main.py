@@ -4,90 +4,113 @@ import json
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone, timedelta
-from web3 import Web3
+
 import requests
-
-# ============================================================
-# DEPENDÊNCIAS OPCIONAIS — GOOGLE SHEETS
-# ============================================================
-try:
-    import gspread
-    from google.oauth2.service_account import Credentials
-    GSHEETS_DISPONIVEL = True
-except Exception:
-    GSHEETS_DISPONIVEL = False
+from web3 import Web3
 
 
 # ============================================================
-# BASE M2M ARENA
-# FAIXA BLINDADA: US$ 0.03 ATÉ US$ 1.50
-# REAL ON-CHAIN + PAINEL WEB
+# BASE M2M ARENA — VERSÃO BLINDADA (TRAVA US$ 2.00 / GORJETA 0.002-0.01 GWEI)
 # ============================================================
 
 CHAIN_ID = 8453
 NOME_REDE = "Base"
 
-MODO_REAL = os.getenv("MODO_REAL", "false").strip().lower() == "true"
+# ------------------------------------------------------------
+# MODO
+# ------------------------------------------------------------
+
+MODO_REAL = (
+    os.getenv("MODO_REAL", "false")
+    .strip()
+    .lower()
+    == "true"
+)
+
+# SEGUNDA TRAVA:
+# mesmo que MODO_REAL=true, o bot só entra em real se
+# CONFIRMAR_REAL=true.
+CONFIRMAR_REAL = (
+    os.getenv("CONFIRMAR_REAL", "false")
+    .strip()
+    .lower()
+    == "true"
+)
+
 PRIVATE_KEY = os.getenv("PRIVATE_KEY", "").strip()
 
-COTACAO_BRL = float(os.getenv("COTACAO_BRL", "5.80"))
+MODO_ATIVO_ONCHAIN = bool(
+    MODO_REAL
+    and CONFIRMAR_REAL
+    and PRIVATE_KEY
+)
+
+# ------------------------------------------------------------
+# PARÂMETROS FINANCEIROS
+# ------------------------------------------------------------
+
+COTACAO_BRL = float(
+    os.getenv("COTACAO_BRL", "5.80")
+)
 
 MARGEM_MINIMA_LUCRO_USD = float(
     os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.03")
 )
 
+# NÃO PERMITIR OPERAÇÃO COM CUSTO ACIMA DESSE VALOR
+MAX_CUSTO_OPERACAO_USD = float(
+    os.getenv("MAX_CUSTO_OPERACAO_USD", "0.08")
+)
+
+# TETO DO VALOR DE RECOMPENSA ANALISADO
 TETO_ATAQUE_LUCRO_USD = float(
     os.getenv("TETO_ATAQUE_LUCRO_USD", "1.50")
 )
 
+# Desconto conservador de slippage / conversão na recompensa
 DESCONTO_SLIPPAGE_REAL = float(
     os.getenv("DESCONTO_SLIPPAGE_REAL", "0.85")
 )
 
+# Limite de perda diária
+MAX_PERDA_DIARIA_USD = float(
+    os.getenv("MAX_PERDA_DIARIA_USD", "0.50")
+)
 
-# ============================================================
-# GORJETA DINÂMICA
-# ============================================================
+# Trava / reserva mínima de ETH (padrão: US$ 2.00 para depósito de US$ 3.00)
+RESERVA_MINIMA_ETH_USD = float(
+    os.getenv("RESERVA_MINIMA_ETH_USD", "2.00")
+)
 
-PERCENTUAL_GORJETA_MICRO = 0.075
-LIMIAR_GORJETA_MICRO_USD = 0.10
+# ------------------------------------------------------------
+# GORJETA EM GWEI (0.002 A 0.01 GWEI)
+# ------------------------------------------------------------
 
-PERCENTUAL_GORJETA_BASE = 0.15
+GORJETA_GWEI = float(
+    os.getenv("GORJETA_GWEI", "0.002")
+)
 
-PERCENTUAL_GORJETA_ALTA = 0.22
-LIMIAR_GORJETA_ALTA_USD = 0.60
+GORJETA_MAX_GWEI = float(
+    os.getenv("GORJETA_MAX_GWEI", "0.01")
+)
 
-
-# ============================================================
-# DIVISÃO CONTÁBIL DO LUCRO
-# ============================================================
+# ------------------------------------------------------------
+# RATEIO CONTÁBIL
+# ------------------------------------------------------------
 
 PERCENTUAL_FUNDO_INFRA = 0.30
 PERCENTUAL_LUCRO_LIVRE = 0.70
 
-RESERVA_MINIMA_ETH_USD = float(
-    os.getenv("RESERVA_MINIMA_ETH_USD", "0.0")
-)
-
-
-# ============================================================
-# VELOCIDADE / CICLO
-# ============================================================
+# ------------------------------------------------------------
+# VELOCIDADE
+# ------------------------------------------------------------
 
 INTERVALO_ENTRE_OPS_SEG = float(
     os.getenv("INTERVALO_ENTRE_OPS_SEG", "1.0")
 )
 
-BLOCOS_ESPERA_CONFIRMACAO = int(
-    os.getenv("BLOCOS_ESPERA_CONFIRMACAO", "1")
-)
-
-TEMPO_MAXIMO_CICLO_SEG = float(
-    os.getenv("TEMPO_MAXIMO_CICLO_SEG", "6.0")
-)
-
 PAUSA_ENTRE_CICLOS_SEG = float(
-    os.getenv("PAUSA_ENTRE_CICLOS_SEG", "0.25")
+    os.getenv("PAUSA_ENTRE_CICLOS_SEG", "0.50")
 )
 
 INTERVALO_VARREDURA_SEG = float(
@@ -99,23 +122,25 @@ LIMITE_COFRES_POR_CICLO = int(
 )
 
 TIMEOUT_RPC_SEG = float(
-    os.getenv("TIMEOUT_RPC_SEG", "3.0")
+    os.getenv("TIMEOUT_RPC_SEG", "5.0")
 )
 
+TIMEOUT_TX_SEG = int(
+    os.getenv("TIMEOUT_TX_SEG", "45")
+)
 
-# ============================================================
+# ------------------------------------------------------------
 # RPC
-# ============================================================
+# ------------------------------------------------------------
 
 RPC_BASE = os.getenv(
     "RPC_BASE",
     "https://mainnet.base.org"
 ).strip()
 
-
-# ============================================================
+# ------------------------------------------------------------
 # PREÇO ETH
-# ============================================================
+# ------------------------------------------------------------
 
 PRICE_SOURCE = os.getenv(
     "PRICE_SOURCE",
@@ -130,64 +155,33 @@ INTERVALO_PRECO_SEG = int(
     os.getenv("INTERVALO_PRECO_SEG", "60")
 )
 
-
-# ============================================================
-# LIMITES
-# ============================================================
+# ------------------------------------------------------------
+# COFRES
+# ------------------------------------------------------------
 
 LIMITE_COFRES = int(
     os.getenv("LIMITE_COFRES", "500")
 )
 
-TIMEOUT_TX_SEG = int(
-    os.getenv("TIMEOUT_TX_SEG", "45")
-)
-
-BASE_FEE_MULTIPLIER = float(
-    os.getenv("BASE_FEE_MULTIPLIER", "2.0")
-)
-
-
-# ============================================================
-# SEGURANÇA
-# ============================================================
-
-MAX_PERDA_DIARIA_USD = float(
-    os.getenv("MAX_PERDA_DIARIA_USD", "5.00")
-)
-
-MAX_REVERTS_CONSECUTIVOS = int(
-    os.getenv("MAX_REVERTS_CONSECUTIVOS", "4")
-)
-
-
-# ============================================================
-# GOOGLE SHEETS
-# ============================================================
-
-GOOGLE_SHEET_ID = os.getenv(
-    "GOOGLE_SHEET_ID",
-    ""
-).strip()
-
-GOOGLE_CREDENTIALS_JSON = os.getenv(
-    "GOOGLE_CREDENTIALS_JSON",
-    ""
-).strip()
-
-
-# ============================================================
-# AUTO REFILL WETH -> ETH
-# ============================================================
+# ------------------------------------------------------------
+# RESERVA / WETH
+# ------------------------------------------------------------
 
 WETH_BASE_ADDR = Web3.to_checksum_address(
     "0x4200000000000000000000000000000000000006"
 )
 
-SALDO_MINIMO_ETH = Web3.to_wei(
-    float(os.getenv("SALDO_MINIMO_ETH", "0.003")),
-    "ether"
-)
+_SALDO_MINIMO_ETH_ENV = os.getenv("SALDO_MINIMO_ETH", "").strip()
+if _SALDO_MINIMO_ETH_ENV:
+    SALDO_MINIMO_ETH = Web3.to_wei(
+        float(_SALDO_MINIMO_ETH_ENV),
+        "ether"
+    )
+else:
+    SALDO_MINIMO_ETH = Web3.to_wei(
+        RESERVA_MINIMA_ETH_USD / max(PRECO_ETH_USD, 1.0),
+        "ether"
+    )
 
 MINIMO_WETH_UNWRAP = Web3.to_wei(
     float(os.getenv("MINIMO_WETH_UNWRAP", "0.002")),
@@ -199,16 +193,13 @@ MAX_WETH_UNWRAP = Web3.to_wei(
     "ether"
 )
 
-ENDERECO_SIMULADOR = Web3.to_checksum_address(
-    "0x000000000000000000000000000000000000dEaD"
-)
-
-
 # ============================================================
 # TIMEZONE
 # ============================================================
 
-FUSO_BRASILIA = timezone(timedelta(hours=-3))
+FUSO_BRASILIA = timezone(
+    timedelta(hours=-3)
+)
 
 
 def agora_brasilia():
@@ -220,7 +211,7 @@ def hora_brasilia_str(formato="%H:%M:%S"):
 
 
 # ============================================================
-# ABIS
+# ABI
 # ============================================================
 
 ABI_ESTRATEGIA = [
@@ -272,7 +263,6 @@ ABI_ESTRATEGIA = [
     }
 ]
 
-
 ABI_WETH = [
     {
         "inputs": [
@@ -310,37 +300,29 @@ ABI_WETH = [
 
 
 # ============================================================
-# MODO
-# ============================================================
-
-MODO_ATIVO_ONCHAIN = bool(
-    MODO_REAL and PRIVATE_KEY
-)
-
-
-# ============================================================
-# DADOS DO PAINEL
+# PAINEL
 # ============================================================
 
 painel_dados = {
-    "status": "Iniciando faixa blindada (US$ 0.03 - US$ 1.50)...",
-
+    "status": "Inicializando modo protegido...",
     "conexao_base": False,
 
     "modo_operacao": (
-        "REAL BLINDADO (ON-CHAIN)"
+        "REAL BLINDADO"
         if MODO_ATIVO_ONCHAIN
-        else "DRY-RUN BLINDADO (ATÉ $1.50)"
+        else "DRY-RUN BLINDADO"
     ),
 
     "cofres_monitorados": 0,
     "bloco_atual": 0,
     "ciclo_atual": 0,
+
     "tempo_ultimo_ciclo": 0.0,
 
     "total_tentativas": 0,
     "vitorias": 0,
     "derrotas": 0,
+    "sem_lucro": 0,
 
     "lucro_acumulado_usd": 0.0,
     "lucro_acumulado_brl": 0.0,
@@ -351,14 +333,13 @@ painel_dados = {
     "livre_70_usd": 0.0,
     "livre_70_brl": 0.0,
 
-    "gas_prioritario_total_usd": 0.0,
-
-    "preco_eth_usd": PRECO_ETH_USD,
-
+    "gas_total_usd": 0.0,
     "perda_dia_usd": 0.0,
+
     "operacoes_dia": 0,
 
     "reverts_consecutivos": 0,
+
     "circuit_breaker": False,
 
     "ultima_atualizacao": "--:--:--",
@@ -369,1097 +350,1587 @@ painel_dados = {
 }
 
 
-# ============================================================
-# LOCKS
-# ============================================================
-
 lock_dados = threading.Lock()
-lock_sheets = threading.Lock()
 lock_nonce = threading.Lock()
-
-
-# ============================================================
-# GOOGLE SHEETS CACHE
-# ============================================================
-
-_cliente_sheets = None
-_abas_cache = {}
-
-_dia_ativo_brt = hora_brasilia_str("%Y-%m-%d")
 
 _preco_eth_cache = {
     "valor": PRECO_ETH_USD,
     "timestamp": 0.0
 }
 
+_dia_ativo_brt = hora_brasilia_str("%Y-%m-%d")
+
+
+# ============================================================
+# UTILITÁRIOS
+# ============================================================
+
+def registrar_status(texto):
+    with lock_dados:
+        painel_dados["status"] = texto
+        painel_dados["ultima_atualizacao"] = (
+            hora_brasilia_str()
+        )
+
+
+def registrar_log_operacao(
+    nome,
+    resultado,
+    lucro_usd=0.0,
+    detalhes=""
+):
+    item = {
+        "hora": hora_brasilia_str(),
+        "cofre": nome,
+        "resultado": resultado,
+        "lucro_usd": round(lucro_usd, 6),
+        "detalhes": detalhes
+    }
+
+    with lock_dados:
+        painel_dados["operacoes"].insert(0, item)
+
+        painel_dados["operacoes"] = (
+            painel_dados["operacoes"][:100]
+        )
+
+
+def resetar_dia_se_necessario():
+    global _dia_ativo_brt
+
+    hoje = hora_brasilia_str("%Y-%m-%d")
+
+    if hoje != _dia_ativo_brt:
+
+        with lock_dados:
+            painel_dados["perda_dia_usd"] = 0.0
+            painel_dados["operacoes_dia"] = 0
+            painel_dados["reverts_consecutivos"] = 0
+            painel_dados["circuit_breaker"] = False
+
+        _dia_ativo_brt = hoje
+
+        print(
+            "🌅 Novo dia: limites diários resetados.",
+            flush=True
+        )
+
+
+def acionar_circuit_breaker(motivo):
+
+    with lock_dados:
+        painel_dados["circuit_breaker"] = True
+        painel_dados["status"] = (
+            f"🛑 CIRCUIT BREAKER: {motivo}"
+        )
+
+    print(
+        f"🛑 CIRCUIT BREAKER ATIVADO: {motivo}",
+        flush=True
+    )
+
 
 # ============================================================
 # PREÇO ETH
 # ============================================================
 
-def atualizar_preco_eth_usd():
-
-    global _preco_eth_cache
+def obter_preco_eth_usd():
 
     agora = time.time()
 
     if (
         agora - _preco_eth_cache["timestamp"]
         < INTERVALO_PRECO_SEG
-        and _preco_eth_cache["valor"] > 0
     ):
         return _preco_eth_cache["valor"]
 
-    if PRICE_SOURCE == "coinbase":
+    try:
+
+        if PRICE_SOURCE == "coinbase":
+
+            r = requests.get(
+                "https://api.coinbase.com/v2/prices/ETH-USD/spot",
+                timeout=5
+            )
+
+            r.raise_for_status()
+
+            valor = float(
+                r.json()["data"]["amount"]
+            )
+
+        else:
+            valor = PRECO_ETH_USD
+
+        _preco_eth_cache["valor"] = valor
+        _preco_eth_cache["timestamp"] = agora
+
+        return valor
+
+    except Exception as e:
+
+        print(
+            f"⚠️ Falha preço ETH: {e}",
+            flush=True
+        )
+
+        return _preco_eth_cache["valor"]
+
+
+# ============================================================
+# RPC
+# ============================================================
+
+def criar_web3():
+
+    provider = Web3.HTTPProvider(
+        RPC_BASE,
+        request_kwargs={
+            "timeout": TIMEOUT_RPC_SEG
+        }
+    )
+
+    w3 = Web3(provider)
+
+    if not w3.is_connected():
+        raise RuntimeError(
+            "Não foi possível conectar à Base."
+        )
+
+    chain_id = w3.eth.chain_id
+
+    if chain_id != CHAIN_ID:
+        raise RuntimeError(
+            f"Chain ID incorreto: {chain_id}"
+        )
+
+    return w3
+
+
+# ============================================================
+# COFRES
+# ============================================================
+
+def carregar_cofres_base():
+
+    url = (
+        "https://api.beefy.finance/vaults/base"
+    )
+
+    for tentativa in range(1, 4):
 
         try:
 
-            resp = requests.get(
-                "https://api.coinbase.com/v2/prices/ETH-USD/spot",
-                timeout=3
+            print(
+                f"🔎 Beefy Base: consulta "
+                f"{tentativa}/3...",
+                flush=True
             )
 
-            resp.raise_for_status()
-
-            valor = float(
-                resp.json()["data"]["amount"]
+            r = requests.get(
+                url,
+                timeout=15
             )
 
-            if valor > 0:
+            print(
+                f"🔎 Beefy Base HTTP: {r.status_code}",
+                flush=True
+            )
 
-                _preco_eth_cache["valor"] = valor
-                _preco_eth_cache["timestamp"] = agora
+            r.raise_for_status()
 
-                with lock_dados:
-                    painel_dados["preco_eth_usd"] = valor
+            dados = r.json()
 
-                return valor
+            print(
+                f"🔎 Beefy Base retornou "
+                f"{len(dados)} registros.",
+                flush=True
+            )
 
-        except Exception:
-            pass
+            cofres = []
 
-    return _preco_eth_cache["valor"]
+            for item in dados:
+
+                if not item.get("active"):
+                    continue
+
+                if not item.get("strategy"):
+                    continue
+
+                cofres.append(item)
+
+                if len(cofres) >= LIMITE_COFRES:
+                    break
+
+            print(
+                f"📦 Cofres Base carregados: "
+                f"{len(cofres)}",
+                flush=True
+            )
+
+            return cofres
+
+        except Exception as e:
+
+            print(
+                f"⚠️ Erro carregando cofres: {e}",
+                flush=True
+            )
+
+            time.sleep(2)
+
+    return []
 
 
 # ============================================================
-# RESET DIÁRIO
+# GORJETA EM GWEI (0.002 A 0.01 GWEI)
 # ============================================================
 
-def verificar_virada_dia_brt(data_atual_str):
+def obter_prioridade_gwei(lucro_antes_gorjeta_usd=0.0):
+    gwei_min = max(0.0, GORJETA_GWEI)
+    gwei_max = max(gwei_min, GORJETA_MAX_GWEI)
+
+    if lucro_antes_gorjeta_usd >= 0.30:
+        gwei_efetivo = gwei_max
+    elif lucro_antes_gorjeta_usd >= 0.10:
+        gwei_efetivo = round((gwei_min + gwei_max) / 2.0, 6)
+    else:
+        gwei_efetivo = gwei_min
+
+    return Web3.to_wei(gwei_efetivo, "gwei"), gwei_efetivo
+
+
+def calcular_gorjeta_gwei_usd(
+    gas_estimado,
+    prioridade_wei,
+    preco_eth_usd
+):
+    gorjeta_eth = (gas_estimado * prioridade_wei) / 10**18
+    return gorjeta_eth * preco_eth_usd
+
+
+# ============================================================
+# GAS
+# ============================================================
+
+def obter_base_fee(w3):
+
+    bloco = w3.eth.get_block("latest")
+
+    base_fee = bloco.get("baseFeePerGas")
+
+    if base_fee is None:
+        return w3.eth.gas_price
+
+    return int(base_fee)
+
+
+def calcular_custo_gas_usd(
+    gas_estimado,
+    max_fee_per_gas,
+    preco_eth_usd
+):
+
+    custo_wei = (
+        gas_estimado *
+        max_fee_per_gas
+    )
+
+    custo_eth = (
+        custo_wei / 10**18
+    )
+
+    return custo_eth * preco_eth_usd
+
+
+# ============================================================
+# VERIFICAÇÃO DE SALDO
+# ============================================================
+
+def saldo_eth_usd(w3, endereco):
+
+    saldo_wei = w3.eth.get_balance(
+        endereco
+    )
+
+    saldo_eth = (
+        saldo_wei / 10**18
+    )
+
+    preco = obter_preco_eth_usd()
+
+    return saldo_eth * preco
+
+
+def saldo_minimo_eth_wei():
+    if _SALDO_MINIMO_ETH_ENV:
+        return SALDO_MINIMO_ETH
+    preco = max(obter_preco_eth_usd(), 1.0)
+    return Web3.to_wei(
+        RESERVA_MINIMA_ETH_USD / preco,
+        "ether"
+    )
+
+
+# ============================================================
+# NONCE
+# ============================================================
+
+def obter_nonce_pendente(w3, endereco):
+
+    with lock_nonce:
+
+        return w3.eth.get_transaction_count(
+            endereco,
+            "pending"
+        )
+
+
+# ============================================================
+# ESTIMATIVA DE RECOMPENSA
+# ============================================================
+
+def obter_call_reward_usd(
+    contrato,
+    executor
+):
+
+    try:
+
+        recompensa_wei = contrato.functions.callReward().call(
+            {
+                "from": executor
+            }
+        )
+
+        recompensa_eth = (
+            recompensa_wei / 10**18
+        )
+
+        preco = obter_preco_eth_usd()
+
+        recompensa_usd = (
+            recompensa_eth * preco
+        )
+
+        return (
+            recompensa_usd,
+            recompensa_wei
+        )
+
+    except Exception as e:
+
+        raise RuntimeError(
+            f"callReward falhou: {e}"
+        )
+
+
+# ============================================================
+# PRÉ-CHECAGEM (TRAVA DE CÁLCULO ANTES DE EXECUTAR)
+# ============================================================
+
+def precheck_operacao(
+    w3,
+    contrato,
+    executor,
+    nome
+):
+
+    try:
+
+        # 1. Pausado?
+        pausado = contrato.functions.paused().call()
+
+        if pausado:
+            return False, "PAUSADO"
+
+        # 2. Recompensa
+        recompensa_usd, recompensa_wei = (
+            obter_call_reward_usd(
+                contrato,
+                executor
+            )
+        )
+
+        if recompensa_usd <= 0:
+            return False, "SEM_RECOMPENSA"
+
+        recompensa_liquida_slippage_usd = (
+            recompensa_usd * DESCONTO_SLIPPAGE_REAL
+        )
+
+        # 3. Teto
+        if recompensa_liquida_slippage_usd > (
+            TETO_ATAQUE_LUCRO_USD * 1.15
+        ):
+            return False, "RECOMPENSA_ACIMA_TETO"
+
+        # 4. Simulação do harvest
+        try:
+
+            contrato.functions.harvest().call(
+                {
+                    "from": executor
+                }
+            )
+
+        except Exception as e:
+
+            return False, (
+                f"HARVEST_NAO_SIMULA: {e}"
+            )
+
+        # 5. Gas + gorjeta em gwei (0.002 a 0.01 gwei)
+        try:
+
+            gas_estimado = (
+                contrato.functions.harvest()
+                .estimate_gas(
+                    {
+                        "from": executor
+                    }
+                )
+            )
+
+        except Exception as e:
+
+            return False, (
+                f"ESTIMATIVA_GAS_FALHOU: {e}"
+            )
+
+        gas_estimado = int(
+            gas_estimado * 1.10
+        )
+
+        preco_eth = obter_preco_eth_usd()
+        base_fee = obter_base_fee(w3)
+
+        custo_base_usd = calcular_custo_gas_usd(
+            gas_estimado,
+            base_fee * 2,
+            preco_eth
+        )
+
+        lucro_previo_usd = recompensa_liquida_slippage_usd - custo_base_usd
+        prioridade_wei, gwei_usado = obter_prioridade_gwei(lucro_previo_usd)
+        max_fee = base_fee * 2 + prioridade_wei
+
+        custo_total_operacao_usd = calcular_custo_gas_usd(
+            gas_estimado,
+            max_fee,
+            preco_eth
+        )
+
+        gorjeta_usd = calcular_gorjeta_gwei_usd(
+            gas_estimado,
+            prioridade_wei,
+            preco_eth
+        )
+
+        # 6. Custo máximo
+        if custo_total_operacao_usd > MAX_CUSTO_OPERACAO_USD:
+
+            return False, (
+                f"GAS_ACIMA_LIMITE:"
+                f"${custo_total_operacao_usd:.4f}"
+            )
+
+        # 7. Trava de cálculo: se o lucro líquido estimado ficar abaixo da margem, nem executa
+        lucro_estimado = (
+            recompensa_liquida_slippage_usd
+            - custo_total_operacao_usd
+        )
+
+        if lucro_estimado < (
+            MARGEM_MINIMA_LUCRO_USD
+        ):
+
+            return False, (
+                f"CALCULO_PERDENDO_OU_SEM_MARGEM:"
+                f"${lucro_estimado:.4f}"
+            )
+
+        # 8. Trava / reserva de ETH (US$ 2.00 por padrão)
+        saldo = saldo_eth_usd(
+            w3,
+            executor
+        )
+
+        if saldo < (
+            RESERVA_MINIMA_ETH_USD
+            + custo_total_operacao_usd
+        ):
+
+            return False, (
+                "RESERVA_ETH_INSUFICIENTE"
+            )
+
+        return True, {
+            "recompensa_usd": recompensa_liquida_slippage_usd,
+            "recompensa_bruta_usd": recompensa_usd,
+            "recompensa_wei": recompensa_wei,
+            "gas_estimado": gas_estimado,
+            "custo_gas_usd": custo_base_usd,
+            "gorjeta_usd": gorjeta_usd,
+            "gorjeta_gwei": gwei_usado,
+            "custo_total_usd": custo_total_operacao_usd,
+            "lucro_estimado": lucro_estimado,
+            "max_fee": max_fee,
+            "priority_fee": prioridade_wei
+        }
+
+    except Exception as e:
+
+        return False, (
+            f"PRECHECK_ERRO: {e}"
+        )
+
+
+# ============================================================
+# EXECUÇÃO REAL
+# ============================================================
+
+def executar_harvest_real(
+    w3,
+    contrato,
+    executor
+):
+
+    try:
+
+        if contrato.functions.paused().call():
+            return {
+                "status": "BLOQUEADA",
+                "motivo": "PAUSADO"
+            }
+
+        recompensa_usd, _ = obter_call_reward_usd(
+            contrato,
+            executor
+        )
+
+        recompensa_liquida_slippage_usd = (
+            recompensa_usd * DESCONTO_SLIPPAGE_REAL
+        )
+
+        contrato.functions.harvest().call(
+            {
+                "from": executor
+            }
+        )
+
+        gas_estimado = (
+            contrato.functions.harvest()
+            .estimate_gas(
+                {
+                    "from": executor
+                }
+            )
+        )
+
+        gas_estimado = int(
+            gas_estimado * 1.10
+        )
+
+        preco_eth = obter_preco_eth_usd()
+        base_fee = obter_base_fee(w3)
+
+        custo_base_usd = calcular_custo_gas_usd(
+            gas_estimado,
+            base_fee * 2,
+            preco_eth
+        )
+
+        lucro_previo_usd = recompensa_liquida_slippage_usd - custo_base_usd
+        prioridade_wei, gwei_usado = obter_prioridade_gwei(lucro_previo_usd)
+        max_fee = base_fee * 2 + prioridade_wei
+
+        custo_total_usd = calcular_custo_gas_usd(
+            gas_estimado,
+            max_fee,
+            preco_eth
+        )
+
+        lucro_liq_final = recompensa_liquida_slippage_usd - custo_total_usd
+
+        if (
+            custo_total_usd > MAX_CUSTO_OPERACAO_USD
+            or lucro_liq_final < MARGEM_MINIMA_LUCRO_USD
+        ):
+            return {
+                "status": "BLOQUEADA",
+                "motivo": (
+                    f"TRAVA_CALCULO_NAO_EXECUTA:"
+                    f"net=${lucro_liq_final:.4f}"
+                )
+            }
+
+        saldo = w3.eth.get_balance(
+            executor
+        )
+
+        custo_maximo_wei = (
+            gas_estimado * max_fee
+        )
+
+        if saldo < (
+            custo_maximo_wei
+            + saldo_minimo_eth_wei()
+        ):
+
+            return {
+                "status": "BLOQUEADA",
+                "motivo": "SALDO_ETH_INSUFICIENTE"
+            }
+
+        nonce = obter_nonce_pendente(
+            w3,
+            executor
+        )
+
+        tx = contrato.functions.harvest().build_transaction(
+            {
+                "from": executor,
+                "nonce": nonce,
+                "chainId": CHAIN_ID,
+                "gas": gas_estimado,
+                "maxFeePerGas": max_fee,
+                "maxPriorityFeePerGas": prioridade_wei
+            }
+        )
+
+        tx_hash = w3.eth.send_raw_transaction(
+            w3.eth.account.sign_transaction(
+                tx,
+                PRIVATE_KEY
+            ).raw_transaction
+        )
+
+        tx_hash_hex = tx_hash.hex()
+
+        print(
+            f"🚀 TX ENVIADA: {tx_hash_hex} (gorjeta {gwei_usado} gwei)",
+            flush=True
+        )
+
+        try:
+
+            receipt = w3.eth.wait_for_transaction_receipt(
+                tx_hash,
+                timeout=TIMEOUT_TX_SEG
+            )
+
+        except Exception as e:
+
+            return {
+                "status": "PENDENTE",
+                "tx": tx_hash_hex,
+                "motivo": str(e)
+            }
+
+        if receipt.status != 1:
+
+            return {
+                "status": "REVERTIDA",
+                "tx": tx_hash_hex
+            }
+
+        gas_used = int(
+            receipt.gasUsed
+        )
+
+        effective_gas_price = int(
+            getattr(
+                receipt,
+                "effectiveGasPrice",
+                0
+            )
+        )
+
+        gas_real_wei = (
+            gas_used *
+            effective_gas_price
+        )
+
+        gas_real_eth = (
+            gas_real_wei / 10**18
+        )
+
+        gas_real_usd = (
+            gas_real_eth *
+            preco_eth
+        )
+
+        return {
+            "status": "CONFIRMADA",
+            "tx": tx_hash_hex,
+            "gas_used": gas_used,
+            "effective_gas_price": effective_gas_price,
+            "gas_real_wei": gas_real_wei,
+            "gas_real_usd": gas_real_usd,
+            "block": receipt.blockNumber
+        }
+
+    except Exception as e:
+
+        return {
+            "status": "ERRO",
+            "motivo": str(e)
+        }
+
+
+# ============================================================
+# DRY RUN
+# ============================================================
+
+def executar_dry_run(
+    w3,
+    contrato,
+    executor
+):
+
+    try:
+
+        contrato.functions.harvest().call(
+            {
+                "from": executor
+            }
+        )
+
+        return {
+            "status": "SIMULADA"
+        }
+
+    except Exception as e:
+
+        return {
+            "status": "ERRO",
+            "motivo": str(e)
+        }
+
+
+# ============================================================
+# MOTOR
+# ============================================================
+
+def executar_motor():
 
     global _dia_ativo_brt
 
-    if data_atual_str != _dia_ativo_brt:
+    print(
+        "==============================================",
+        flush=True
+    )
 
-        _dia_ativo_brt = data_atual_str
+    print(
+        "🚀 BASE M2M ARENA",
+        flush=True
+    )
 
-        with lock_dados:
-
-            painel_dados["operacoes_dia"] = 0
-            painel_dados["perda_dia_usd"] = 0.0
-            painel_dados["reverts_consecutivos"] = 0
-            painel_dados["circuit_breaker"] = False
-
-
-# ============================================================
-# CIRCUIT BREAKER
-# ============================================================
-
-def circuito_bloqueado():
-
-    with lock_dados:
-        return bool(painel_dados["circuit_breaker"])
-
-
-def registrar_revert_cb():
-
-    with lock_dados:
-
-        painel_dados["reverts_consecutivos"] += 1
-
-        if (
-            painel_dados["reverts_consecutivos"]
-            >= MAX_REVERTS_CONSECUTIVOS
-        ):
-
-            painel_dados["circuit_breaker"] = True
-
-            painel_dados["status"] = (
-                "CIRCUIT BREAKER: reverts consecutivos "
-                "atingiram o limite."
-            )
-
-
-def resetar_reverts_cb():
-
-    with lock_dados:
-        painel_dados["reverts_consecutivos"] = 0
-
-
-def registrar_perda_cb(valor_usd):
-
-    with lock_dados:
-
-        painel_dados["perda_dia_usd"] += max(
-            0.0,
-            valor_usd
-        )
-
-        if (
-            painel_dados["perda_dia_usd"]
-            >= MAX_PERDA_DIARIA_USD
-        ):
-
-            painel_dados["circuit_breaker"] = True
-
-            painel_dados["status"] = (
-                "CIRCUIT BREAKER: limite de perda "
-                "diária atingido."
-            )
-
-
-def registrar_operacao_cb():
-
-    with lock_dados:
-        painel_dados["operacoes_dia"] += 1
-
-
-# ============================================================
-# GOOGLE SHEETS
-# ============================================================
-
-def obter_cliente_sheets():
-
-    global _cliente_sheets
-
-    if _cliente_sheets is not None:
-        return _cliente_sheets
-
-    if (
-        not GSHEETS_DISPONIVEL
-        or not GOOGLE_SHEET_ID
-        or not GOOGLE_CREDENTIALS_JSON
-    ):
-        return None
-
-    try:
-
-        creds_dict = json.loads(
-            GOOGLE_CREDENTIALS_JSON
-        )
-
-        scopes = [
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive"
-        ]
-
-        creds = Credentials.from_service_account_info(
-            creds_dict,
-            scopes=scopes
-        )
-
-        _cliente_sheets = gspread.authorize(
-            creds
-        )
-
-        return _cliente_sheets
-
-    except Exception as e:
+    if MODO_ATIVO_ONCHAIN:
 
         print(
-            f"⚠️ Aviso Google Sheets: {e}",
+            "🔴 MODO REAL ON-CHAIN BLINDADO",
             flush=True
         )
 
-        return None
-
-
-def obter_aba_diaria_sheets(data_brt_str):
-
-    if data_brt_str in _abas_cache:
-        return _abas_cache[data_brt_str]
-
-    cliente = obter_cliente_sheets()
-
-    if cliente is None:
-        return None
-
-    try:
-
-        planilha = cliente.open_by_key(
-            GOOGLE_SHEET_ID
-        )
-
-        try:
-
-            ws = planilha.worksheet(
-                data_brt_str
-            )
-
-        except gspread.WorksheetNotFound:
-
-            ws = planilha.add_worksheet(
-                title=data_brt_str,
-                rows=2000,
-                cols=14
-            )
-
-        if not ws.row_values(1):
-
-            ws.update(
-                "A1:M3",
-                [
-                    [
-                        f"FECHAMENTO DIÁRIO ({data_brt_str} • 00:00 às 23:59 BRT)",
-                        "Vitórias",
-                        "Líquido Total (US$)",
-                        "Líquido Total (R$)",
-                        "70% Livre/Admin (US$)",
-                        "70% Livre/Admin (R$)",
-                        "30% Fundo Infra/Taxas (US$)",
-                        "30% Fundo Infra/Taxas (R$)",
-                        "Gas + Gorjeta (US$)",
-                        "",
-                        "",
-                        "",
-                        ""
-                    ],
-                    [
-                        "TOTAIS DO DIA",
-                        "=CONT.VALORES(A6:A2000)",
-                        "=SOMA(F6:F2000)",
-                        "=SOMA(G6:G2000)",
-                        "=SOMA(K6:K2000)",
-                        "=SOMA(L6:L2000)",
-                        "=SOMA(I6:I2000)",
-                        "=SOMA(J6:J2000)",
-                        "=SOMA(H6:H2000)",
-                        "",
-                        "",
-                        "",
-                        ""
-                    ],
-                    [
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        ""
-                    ]
-                ],
-                value_input_option="USER_ENTERED"
-            )
-
-            ws.update(
-                "A5:M5",
-                [[
-                    "Data_BRT",
-                    "Hora_BRT",
-                    "Modo",
-                    "Bloco",
-                    "Cofre",
-                    "Lucro_Liquido_USD",
-                    "Lucro_Liquido_BRL",
-                    "Gas_Gorjeta_USD",
-                    "Fundo_30_USD",
-                    "Fundo_30_BRL",
-                    "Livre_70_USD",
-                    "Livre_70_BRL",
-                    "Detalhes"
-                ]],
-                value_input_option="USER_ENTERED"
-            )
-
-        _abas_cache[data_brt_str] = ws
-
-        return ws
-
-    except Exception as e:
+    else:
 
         print(
-            f"⚠️ Aviso ao abrir aba diária "
-            f"({data_brt_str}): {e}",
+            "🟢 DRY-RUN BLINDADO",
             flush=True
         )
 
-        return None
+    print(
+        "==============================================",
+        flush=True
+    )
 
+    try:
 
-def registrar_vitoria_sheets(
-    data_brt_str,
-    linha_dados
-):
+        w3 = criar_web3()
 
-    with lock_sheets:
-
-        ws = obter_aba_diaria_sheets(
-            data_brt_str
+        print(
+            f"🌐 RPC: {RPC_BASE}",
+            flush=True
         )
 
-        if ws is None:
-            return
+        print(
+            f"🔗 Conectado à Base: "
+            f"{w3.is_connected()}",
+            flush=True
+        )
+
+        print(
+            f"⛓️ Chain ID confirmado: "
+            f"{w3.eth.chain_id}",
+            flush=True
+        )
+
+    except Exception as e:
+
+        registrar_status(
+            f"ERRO RPC: {e}"
+        )
+
+        print(
+            f"❌ {e}",
+            flush=True
+        )
+
+        return
+
+    executor = None
+
+    if MODO_ATIVO_ONCHAIN:
 
         try:
 
-            ws.append_row(
-                linha_dados,
-                table_range="A5",
-                value_input_option="USER_ENTERED"
+            conta = w3.eth.account.from_key(
+                PRIVATE_KEY
+            )
+
+            executor = conta.address
+
+            print(
+                f"🔐 Carteira: {executor}",
+                flush=True
+            )
+
+            saldo = w3.eth.get_balance(
+                executor
+            )
+
+            print(
+                f"💰 Saldo ETH: "
+                f"{saldo / 10**18:.8f}",
+                flush=True
             )
 
         except Exception as e:
 
             print(
-                f"⚠️ Falha ao gravar linha "
-                f"no Google Sheets: {e}",
+                f"❌ Erro carteira: {e}",
                 flush=True
             )
 
+            return
+
+    else:
+
+        executor = Web3.to_checksum_address(
+            "0x000000000000000000000000000000000000dEaD"
+        )
+
+    while True:
+
+        resetar_dia_se_necessario()
+
+        with lock_dados:
+
+            if painel_dados["circuit_breaker"]:
+
+                print(
+                    "🛑 Motor parado pelo "
+                    "circuit breaker.",
+                    flush=True
+                )
+
+                time.sleep(10)
+
+                continue
+
+        cofres = carregar_cofres_base()
+
+        with lock_dados:
+            painel_dados["cofres_monitorados"] = len(
+                cofres
+            )
+
+        if not cofres:
+
+            registrar_status(
+                "Nenhum cofre disponível."
+            )
+
+            time.sleep(10)
+
+            continue
+
+        ciclo_inicio = time.time()
+
+        with lock_dados:
+
+            painel_dados["ciclo_atual"] += 1
+
+            ciclo = (
+                painel_dados["ciclo_atual"]
+            )
+
+        print(
+            f"🔄 CICLO {ciclo} | "
+            f"{len(cofres)} cofres",
+            flush=True
+        )
+
+        for cofre in cofres[
+            :LIMITE_COFRES_POR_CICLO
+        ]:
+
+            resetar_dia_se_necessario()
+
+            with lock_dados:
+
+                if painel_dados[
+                    "circuit_breaker"
+                ]:
+
+                    break
+
+            try:
+
+                nome = cofre.get(
+                    "name",
+                    "SEM_NOME"
+                )
+
+                strategy_address = cofre.get(
+                    "strategy"
+                )
+
+                if not strategy_address:
+                    continue
+
+                try:
+
+                    strategy_address = (
+                        Web3.to_checksum_address(
+                            strategy_address
+                        )
+                    )
+
+                except Exception:
+
+                    print(
+                        f"⚠️ Endereço inválido "
+                        f"{nome}",
+                        flush=True
+                    )
+
+                    continue
+
+                contrato = w3.eth.contract(
+                    address=strategy_address,
+                    abi=ABI_ESTRATEGIA
+                )
+
+                ok, dados = precheck_operacao(
+                    w3,
+                    contrato,
+                    executor,
+                    nome
+                )
+
+                if not ok:
+
+                    print(
+                        f"⏭️ {nome}: {dados}",
+                        flush=True
+                    )
+
+                    continue
+
+                recompensa_usd = (
+                    dados["recompensa_usd"]
+                )
+
+                lucro_estimado = (
+                    dados["lucro_estimado"]
+                )
+
+                custo_estimado = (
+                    dados["custo_total_usd"]
+                )
+
+                gwei_usado = (
+                    dados["gorjeta_gwei"]
+                )
+
+                print(
+                    f"🎯 CANDIDATO {nome} | "
+                    f"Reward aj. ${recompensa_usd:.4f} | "
+                    f"Custo tot. ${custo_estimado:.4f} ({gwei_usado} gwei) | "
+                    f"Net est. ${lucro_estimado:.4f}",
+                    flush=True
+                )
+
+                with lock_dados:
+
+                    perda_dia = (
+                        painel_dados[
+                            "perda_dia_usd"
+                        ]
+                    )
+
+                if (
+                    perda_dia
+                    + custo_estimado
+                    > MAX_PERDA_DIARIA_USD
+                ):
+
+                    acionar_circuit_breaker(
+                        "limite de perda diária atingido"
+                    )
+
+                    break
+
+                if not MODO_ATIVO_ONCHAIN:
+
+                    resultado = executar_dry_run(
+                        w3,
+                        contrato,
+                        executor
+                    )
+
+                    if resultado["status"] == "SIMULADA":
+
+                        with lock_dados:
+
+                            painel_dados[
+                                "total_tentativas"
+                            ] += 1
+
+                        registrar_log_operacao(
+                            nome,
+                            "SIMULADA",
+                            lucro_estimado,
+                            (
+                                f"Reward ${recompensa_usd:.4f} | "
+                                f"Custo tot. ${custo_estimado:.4f} ({gwei_usado} gwei)"
+                            )
+                        )
+
+                    else:
+
+                        print(
+                            f"⚠️ Dry-run falhou "
+                            f"{nome}: "
+                            f"{resultado.get('motivo')}",
+                            flush=True
+                        )
+
+                    time.sleep(
+                        INTERVALO_ENTRE_OPS_SEG
+                    )
+
+                    continue
+
+                resultado = executar_harvest_real(
+                    w3,
+                    contrato,
+                    executor
+                )
+
+                status = resultado["status"]
+
+                if status == "PENDENTE":
+
+                    print(
+                        f"🟡 TX PENDENTE "
+                        f"{nome} | "
+                        f"{resultado['tx']}",
+                        flush=True
+                    )
+
+                    registrar_log_operacao(
+                        nome,
+                        "PENDENTE",
+                        0.0,
+                        resultado["tx"]
+                    )
+
+                    continue
+
+                if status == "REVERTIDA":
+
+                    with lock_dados:
+
+                        painel_dados[
+                            "derrotas"
+                        ] += 1
+
+                        painel_dados[
+                            "reverts_consecutivos"
+                        ] += 1
+
+                    print(
+                        f"🔴 [REVERTIDA] "
+                        f"{nome} | "
+                        f"TX {resultado.get('tx')}",
+                        flush=True
+                    )
+
+                    registrar_log_operacao(
+                        nome,
+                        "REVERTIDA",
+                        0.0,
+                        resultado.get("tx", "")
+                    )
+
+                    with lock_dados:
+
+                        if (
+                            painel_dados[
+                                "reverts_consecutivos"
+                            ]
+                            >= 4
+                        ):
+
+                            acionar_circuit_breaker(
+                                "4 reverts consecutivos"
+                            )
+
+                    continue
+
+                if status != "CONFIRMADA":
+
+                    print(
+                        f"⚠️ Falha {nome}: "
+                        f"{resultado.get('motivo')}",
+                        flush=True
+                    )
+
+                    continue
+
+                gas_real_usd = (
+                    resultado[
+                        "gas_real_usd"
+                    ]
+                )
+
+                tx = resultado["tx"]
+
+                print(
+                    f"✅ TX CONFIRMADA {nome} | "
+                    f"Gas REAL ${gas_real_usd:.4f} | "
+                    f"TX {tx}",
+                    flush=True
+                )
+
+                with lock_dados:
+
+                    painel_dados[
+                        "total_tentativas"
+                    ] += 1
+
+                    painel_dados[
+                        "gas_total_usd"
+                    ] += gas_real_usd
+
+                    painel_dados[
+                        "perda_dia_usd"
+                    ] += gas_real_usd
+
+                    painel_dados[
+                        "sem_lucro"
+                    ] += 1
+
+                    painel_dados[
+                        "reverts_consecutivos"
+                    ] = 0
+
+                registrar_log_operacao(
+                    nome,
+                    "SEM LUCRO COMPROVADO",
+                    0.0,
+                    (
+                        f"TX {tx} | "
+                        f"Gas real "
+                        f"${gas_real_usd:.4f}"
+                    )
+                )
+
+                print(
+                    f"🛑 [SEM LUCRO COMPROVADO] "
+                    f"{nome} | "
+                    f"Gas ${gas_real_usd:.4f}",
+                    flush=True
+                )
+
+                with lock_dados:
+
+                    perda_atual = (
+                        painel_dados[
+                            "perda_dia_usd"
+                        ]
+                    )
+
+                if (
+                    perda_atual
+                    >= MAX_PERDA_DIARIA_USD
+                ):
+
+                    acionar_circuit_breaker(
+                        "perda diária atingida após TX"
+                    )
+
+                    break
+
+                time.sleep(
+                    INTERVALO_ENTRE_OPS_SEG
+                )
+
+            except Exception as e:
+
+                print(
+                    f"⚠️ Cofre ignorado "
+                    f"{cofre.get('name', 'SEM_NOME')}: "
+                    f"{repr(e)}",
+                    flush=True
+                )
+
+            if INTERVALO_VARREDURA_SEG > 0:
+                time.sleep(
+                    INTERVALO_VARREDURA_SEG
+                )
+
+        tempo_ciclo = (
+            time.time()
+            - ciclo_inicio
+        )
+
+        with lock_dados:
+
+            painel_dados[
+                "tempo_ultimo_ciclo"
+            ] = tempo_ciclo
+
+            painel_dados[
+                "bloco_atual"
+            ] = w3.eth.block_number
+
+            painel_dados[
+                "ultima_atualizacao"
+            ] = hora_brasilia_str()
+
+        print(
+            f"🏁 CICLO {ciclo} concluído "
+            f"em {tempo_ciclo:.2f}s",
+            flush=True
+        )
+
+        time.sleep(
+            PAUSA_ENTRE_CICLOS_SEG
+        )
+
 
 # ============================================================
-# PAINEL HTML
+# PAINEL WEB
 # ============================================================
 
-HTML_PAINEL = """<!DOCTYPE html>
+HTML_PAINEL = """
+<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-
-<title>Base M2M Arena — Faixa Blindada ($0.03 - $1.50)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Base M2M Arena</title>
 
 <style>
 
-* {
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-    font-family:
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        Roboto,
-        sans-serif;
-}
-
 body {
-    background: #0b0f19;
-    color: #e2e8f0;
-    padding: 20px;
+    margin:0;
+    background:#080b12;
+    color:#fff;
+    font-family:Arial,sans-serif;
 }
 
-.header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-bottom: 24px;
-    border-bottom: 1px solid #1e293b;
-    padding-bottom: 16px;
+.container {
+    max-width:1200px;
+    margin:auto;
+    padding:24px;
 }
 
-.title {
-    font-size: 1.35rem;
-    font-weight: 700;
-    color: #f8fafc;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-
-.badge {
-    background: #1e3a8a;
-    color: #93c5fd;
-    padding: 4px 10px;
-    border-radius: 999px;
-    font-size: 0.78rem;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    border: 1px solid #3b82f6;
-}
-
-.badge.real {
-    background: #064e3b;
-    color: #6ee7b7;
-    border-color: #10b981;
-}
-
-.dot {
-    width: 8px;
-    height: 8px;
-    background: #3b82f6;
-    border-radius: 50%;
-    animation: pulse 1.5s infinite;
-}
-
-.badge.real .dot {
-    background: #10b981;
-}
-
-@keyframes pulse {
-    0%, 100% {
-        opacity: 1;
-    }
-
-    50% {
-        opacity: 0.3;
-    }
+h1 {
+    margin-bottom:4px;
 }
 
 .sub {
-    font-size: 0.85rem;
-    color: #94a3b8;
+    color:#8f98a8;
+    margin-bottom:24px;
 }
 
 .grid {
-    display: grid;
+    display:grid;
     grid-template-columns:
-        repeat(auto-fit, minmax(220px, 1fr));
-
-    gap: 16px;
-    margin-bottom: 24px;
+        repeat(auto-fit,minmax(180px,1fr));
+    gap:14px;
 }
 
 .card {
-    background: #111827;
-    border: 1px solid #1f2937;
-    border-radius: 12px;
-    padding: 18px;
+    background:#111722;
+    border:1px solid #242c3b;
+    border-radius:14px;
+    padding:18px;
 }
 
-.card-label {
-    font-size: 0.76rem;
-    color: #94a3b8;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin-bottom: 8px;
+.label {
+    color:#8f98a8;
+    font-size:12px;
 }
 
-.card-val {
-    font-size: 1.65rem;
-    font-weight: 700;
-    color: #f8fafc;
-    margin-bottom: 8px;
+.value {
+    font-size:26px;
+    font-weight:bold;
+    margin-top:8px;
 }
 
-.card-val.green {
-    color: #34d399;
-}
-
-.card-val.amber {
-    color: #fbbf24;
-}
-
-.card-val.red {
-    color: #f87171;
-}
-
-.card-lines {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 0.82rem;
-    color: #cbd5e1;
-}
-
-.card-lines span strong {
-    color: #f8fafc;
-    font-weight: 600;
-}
-
-.card-sub {
-    font-size: 0.8rem;
-    color: #64748b;
-    margin-top: 6px;
-}
-
-.table-box {
-    background: #111827;
-    border: 1px solid #1f2937;
-    border-radius: 12px;
-    overflow: hidden;
-}
-
-.table-head {
-    padding: 14px 18px;
-    border-bottom: 1px solid #1f2937;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-}
-
-.table-title {
-    font-weight: 600;
-    font-size: 0.95rem;
+.status {
+    margin:20px 0;
+    padding:14px;
+    border-radius:12px;
+    background:#111722;
+    border:1px solid #242c3b;
 }
 
 table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 0.88rem;
+    width:100%;
+    border-collapse:collapse;
+    margin-top:20px;
+}
+
+th,td {
+    padding:10px;
+    border-bottom:1px solid #242c3b;
+    text-align:left;
+    font-size:12px;
 }
 
 th {
-    text-align: left;
-    padding: 12px 16px;
-    background: #0f172a;
-    color: #94a3b8;
-    font-weight: 600;
-    font-size: 0.78rem;
-    text-transform: uppercase;
+    color:#8f98a8;
 }
 
-td {
-    padding: 12px 16px;
-    border-top: 1px solid #1e293b;
+.good {
+    color:#4ade80;
 }
 
-tr:hover td {
-    background: #161f33;
+.bad {
+    color:#fb7185;
 }
 
-.pill-base {
-    background: #1e3a8a;
-    color: #93c5fd;
-    padding: 2px 8px;
-    border-radius: 6px;
-    font-size: 0.75rem;
-    font-weight: 600;
-}
-
-.status-pill {
-    padding: 4px 10px;
-    border-radius: 20px;
-    font-size: 0.75rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    display: inline-block;
-}
-
-.status-win {
-    background: rgba(52, 211, 153, 0.2);
-    color: #34d399;
-    border: 1px solid rgba(52, 211, 153, 0.4);
-}
-
-.status-lose {
-    background: rgba(248, 113, 113, 0.2);
-    color: #f87171;
-    border: 1px solid rgba(248, 113, 113, 0.4);
-}
-
-.profit {
-    color: #34d399;
-    font-weight: 700;
-}
-
-.empty {
-    text-align: center;
-    padding: 36px;
-    color: #64748b;
-}
-
-@media (max-width: 640px) {
-
-    th:nth-child(2),
-    td:nth-child(2),
-    th:nth-child(5),
-    td:nth-child(5) {
-        display: none;
-    }
-
+.warn {
+    color:#fbbf24;
 }
 
 </style>
-
 </head>
 
 <body>
 
-<div class="header">
+<div class="container">
 
-    <div>
+<h1>🚀 BASE M2M ARENA</h1>
 
-        <div class="title">
-
-            🔵 Base M2M Arena
-
-            <span class="badge" id="modo-pill">
-
-                <span class="dot"></span>
-
-                <span id="modo-badge">
-                    DRY-RUN BLINDADO
-                </span>
-
-            </span>
-
-        </div>
-
-        <div class="sub" id="status-line">
-            Conectando ao motor...
-        </div>
-
-    </div>
-
-    <div class="sub" id="clock-line">
-        Atualizado: --:--:--
-    </div>
-
+<div class="sub">
+Painel de execução e proteção financeira
 </div>
 
+<div class="status" id="status">
+Carregando...
+</div>
 
 <div class="grid">
 
 <div class="card">
-
-<div class="card-label">
-1. Corridas Vencidas (Até $1.50)
+<div class="label">
+Vitórias reais
 </div>
-
-<div class="card-val green" id="vitorias">
+<div class="value good" id="vitorias">
 0
 </div>
-
-<div class="card-lines">
-
-<span id="linha-liquido">
-Líquido:
-<strong>US$ 0.00</strong>
-•
-<strong>R$ 0.00</strong>
-</span>
-
-<span id="linha-livre-70">
-70% Livre/Admin:
-<strong>US$ 0.00</strong>
-•
-<strong>R$ 0.00</strong>
-</span>
-
 </div>
-
-</div>
-
 
 <div class="card">
-
-<div class="card-label">
-2. Fundo 30% (Infra, Projetos e Taxas)
+<div class="label">
+Sem lucro comprovado
 </div>
-
-<div class="card-val amber"
-     id="fundo-30-destaque">
-US$ 0.00
-</div>
-
-<div class="card-lines">
-
-<span id="linha-fundo-30-brl">
-Em Reais:
-<strong>R$ 0.00</strong>
-</span>
-
-<span class="card-sub" style="margin-top:0;">
-Reserva p/ estrutura, nós e taxas
-</span>
-
-</div>
-
-</div>
-
-
-<div class="card">
-
-<div class="card-label">
-3. Concorrente / Revertido
-</div>
-
-<div class="card-val red" id="derrotas">
+<div class="value warn" id="sem_lucro">
 0
 </div>
-
-<div class="card-sub">
-Prêmios > $1.50 ignorados
 </div>
-
-</div>
-
 
 <div class="card">
-
-<div class="card-label">
-4. Alvos na Faixa Blindada
+<div class="label">
+Gas total
+</div>
+<div class="value" id="gas">
+$0.00
+</div>
 </div>
 
-<div class="card-val" id="total-tentativas">
+<div class="card">
+<div class="label">
+Perda do dia
+</div>
+<div class="value bad" id="perda">
+$0.00
+</div>
+</div>
+
+<div class="card">
+<div class="label">
+Circuit Breaker
+</div>
+<div class="value" id="breaker">
+OFF
+</div>
+</div>
+
+<div class="card">
+<div class="label">
+Cofres monitorados
+</div>
+<div class="value" id="cofres">
 0
 </div>
-
-<div class="card-sub" id="gas-prioritario">
-Gas + Gorjeta (7.5%/15%/22%):
-US$ 0.00
 </div>
 
 </div>
 
-
-<div class="card">
-
-<div class="card-label">
-5. Velocidade de Varredura
-</div>
-
-<div class="card-val" id="ciclo-tempo">
-0.0s
-</div>
-
-<div class="card-sub" id="bloco-num">
-Bloco Base: #0
-</div>
-
-<div class="card-sub" id="eth-line" style="margin-top:2px;">
-ETH: US$ 0.00
-</div>
-
-</div>
-
-</div>
-
-
-<div class="table-box">
-
-<div class="table-head">
-
-<span class="table-title">
-⚔️ Disputa Faixa Blindada
-(US$ 0.03 – US$ 1.50 |
-Gorjeta 7,5% / 15% / 22%)
-</span>
-
-<span class="sub">
-70% Livre/Admin • 30% Infra, Projetos e Taxas
-</span>
-
-</div>
-
-
-<div style="overflow-x:auto;">
+<h3>Operações</h3>
 
 <table>
 
 <thead>
 
 <tr>
-
-<th>
-Hora (BRT)
-</th>
-
-<th>
-Bloco Chegada
-</th>
-
-<th>
-Cofre / Estratégia
-</th>
-
-<th>
-Resultado
-</th>
-
-<th>
-Lucro Líquido
-</th>
-
-<th>
-Cronômetro, Taxa Rede & Gorjeta
-</th>
-
+<th>Hora</th>
+<th>Cofre</th>
+<th>Resultado</th>
+<th>Lucro</th>
+<th>Detalhes</th>
 </tr>
 
 </thead>
 
-<tbody id="tabela-ops">
-
-<tr>
-
-<td colspan="6" class="empty">
-Buscando oportunidades na faixa
-US$ 0.03 a US$ 1.50...
-</td>
-
-</tr>
-
-</tbody>
+<tbody id="tabela"></tbody>
 
 </table>
 
 </div>
 
-</div>
-
-
 <script>
 
-async function atualizarPainel() {
+async function atualizar() {
 
     try {
 
-        const resp =
-            await fetch(
-                '/api/status',
-                {
-                    cache: 'no-store'
-                }
-            );
+        const r =
+            await fetch("/api/status");
 
         const d =
-            await resp.json();
-
-
-        const pill =
-            document.getElementById(
-                'modo-pill'
-            );
-
-
-        if (
-            d.modo_operacao.startsWith('REAL')
-        ) {
-
-            pill.classList.add('real');
-
-        } else {
-
-            pill.classList.remove('real');
-
-        }
-
+            await r.json();
 
         document.getElementById(
-            'modo-badge'
-        ).textContent =
-            d.modo_operacao;
-
-
-        document.getElementById(
-            'status-line'
-        ).textContent =
+            "status"
+        ).innerText =
             d.status;
 
-
         document.getElementById(
-            'clock-line'
-        ).textContent =
-            'Última leitura (BRT): ' +
-            d.ultima_atualizacao;
-
-
-        document.getElementById(
-            'vitorias'
-        ).textContent =
+            "vitorias"
+        ).innerText =
             d.vitorias;
 
+        document.getElementById(
+            "sem_lucro"
+        ).innerText =
+            d.sem_lucro;
 
         document.getElementById(
-            'derrotas'
-        ).textContent =
-            d.derrotas;
-
-
-        document.getElementById(
-            'total-tentativas'
-        ).textContent =
-            d.total_tentativas;
-
+            "gas"
+        ).innerText =
+            "$" +
+            Number(
+                d.gas_total_usd
+            ).toFixed(4);
 
         document.getElementById(
-            'linha-liquido'
-        ).innerHTML =
-            'Líquido: <strong>US$ ' +
-            d.lucro_acumulado_usd.toFixed(2) +
-            '</strong> • <strong>R$ ' +
-            d.lucro_acumulado_brl.toFixed(2) +
-            '</strong>';
-
+            "perda"
+        ).innerText =
+            "$" +
+            Number(
+                d.perda_dia_usd
+            ).toFixed(4);
 
         document.getElementById(
-            'linha-livre-70'
-        ).innerHTML =
-            '70% Livre/Admin: <strong>US$ ' +
-            d.livre_70_usd.toFixed(2) +
-            '</strong> • <strong>R$ ' +
-            d.livre_70_brl.toFixed(2) +
-            '</strong>';
+            "cofres"
+        ).innerText =
+            d.cofres_monitorados;
 
-
-        document.getElementById(
-            'fundo-30-destaque'
-        ).textContent =
-            'US$ ' +
-            d.fundo_30_usd.toFixed(2);
-
-
-        document.getElementById(
-            'linha-fundo-30-brl'
-        ).innerHTML =
-            'Em Reais: <strong>R$ ' +
-            d.fundo_30_brl.toFixed(2) +
-            '</strong>';
-
-
-        document.getElementById(
-            'gas-prioritario'
-        ).textContent =
-            'Gas + Gorjeta: US$ ' +
-            d.gas_prioritario_total_usd.toFixed(2);
-
-
-        document.getElementById(
-            'bloco-num'
-        ).textContent =
-            'Bloco Base: #' +
-            d.bloco_atual;
-
-
-        document.getElementById(
-            'eth-line'
-        ).textContent =
-            'ETH: US$ ' +
-            d.preco_eth_usd.toFixed(2);
-
-
-        document.getElementById(
-            'ciclo-tempo'
-        ).textContent =
-            d.tempo_ultimo_ciclo.toFixed(1) +
-            's';
-
-
-        const tbody =
+        const breaker =
             document.getElementById(
-                'tabela-ops'
+                "breaker"
             );
 
+        breaker.innerText =
+            d.circuit_breaker
+            ? "ATIVO"
+            : "OFF";
 
-        if (
-            d.operacoes.length === 0
+        breaker.className =
+            "value " +
+            (
+                d.circuit_breaker
+                ? "bad"
+                : "good"
+            );
+
+        const tabela =
+            document.getElementById(
+                "tabela"
+            );
+
+        tabela.innerHTML = "";
+
+        for (
+            const op
+            of d.operacoes
         ) {
 
-            return;
+            const tr =
+                document.createElement(
+                    "tr"
+                );
 
+            tr.innerHTML = `
+                <td>${op.hora}</td>
+                <td>${op.cofre}</td>
+                <td>${op.resultado}</td>
+                <td>$${Number(
+                    op.lucro_usd
+                ).toFixed(4)}</td>
+                <td>${op.detalhes}</td>
+            `;
+
+            tabela.appendChild(tr);
         }
 
-
-        tbody.innerHTML =
-            d.operacoes.map(
-                op => `
-
-<tr>
-
-<td>
-${op.hora}
-</td>
-
-<td>
-#${op.bloco}
-</td>
-
-<td>
-<span class="pill-base">
-BASE
-</span>
-
-<strong>
-${op.cofre}
-</strong>
-
-</td>
-
-<td>
-
-<span class="status-pill ${
-    op.status === 'VITÓRIA'
-        ? 'status-win'
-        : 'status-lose'
-}">
-
-${op.status}
-
-</span>
-
-</td>
-
-<td class="profit">
-
-${
-    op.status === 'VITÓRIA'
-        ? '+US$ ' +
-          op.liquido.toFixed(3)
-        : 'US$ 0.000'
-}
-
-<span
-style="
-color:#94a3b8;
-font-weight:400;
-">
-
-${
-    op.status === 'VITÓRIA'
-        ? '(R$ ' +
-          op.liquido_brl.toFixed(2) +
-          ')'
-        : '(Perdida)'
-}
-
-</span>
-
-</td>
-
-<td>
-${op.mensagem_disputa}
-</td>
-
-</tr>
-
-`
-            ).join('');
-
-    }
-
-    catch (e) {
+    } catch(e) {
 
         document.getElementById(
-            'status-line'
-        ).textContent =
-            'Reconectando ao motor...';
+            "status"
+        ).innerText =
+            "⚠️ Reconectando ao motor...";
 
     }
-
 }
 
-
-atualizarPainel();
-
 setInterval(
-    atualizarPainel,
+    atualizar,
     2000
 );
+
+atualizar();
 
 </script>
 
@@ -1469,31 +1940,53 @@ setInterval(
 
 
 # ============================================================
-# SERVIDOR WEB
+# HTTP
 # ============================================================
 
 class ArenaHandler(
     BaseHTTPRequestHandler
 ):
 
+    def log_message(
+        self,
+        format,
+        *args
+    ):
+        return
+
     def do_GET(self):
 
-        caminho = self.path.split("?")[0]
+        if self.path == "/health":
 
-        # ----------------------------------------------------
-        # HEALTH CHECK
-        # ----------------------------------------------------
+            self.send_response(200)
 
-        if caminho == "/health":
+            self.send_header(
+                "Content-Type",
+                "text/plain; charset=utf-8"
+            )
 
-            resposta = {
-                "status": "ok",
-                "servico": "Base M2M Arena",
-                "hora_brt": hora_brasilia_str()
-            }
+            self.end_headers()
+
+            self.wfile.write(
+                b"OK"
+            )
+
+            return
+
+        if self.path == "/api/status":
+
+            with lock_dados:
+
+                dados = dict(
+                    painel_dados
+                )
+
+                dados[
+                    "cofres_auditados_estado"
+                ] = {}
 
             corpo = json.dumps(
-                resposta,
+                dados,
                 ensure_ascii=False
             ).encode("utf-8")
 
@@ -1502,11 +1995,6 @@ class ArenaHandler(
             self.send_header(
                 "Content-Type",
                 "application/json; charset=utf-8"
-            )
-
-            self.send_header(
-                "Content-Length",
-                str(len(corpo))
             )
 
             self.send_header(
@@ -1516,67 +2004,11 @@ class ArenaHandler(
 
             self.end_headers()
 
-            self.wfile.write(corpo)
+            self.wfile.write(
+                corpo
+            )
 
             return
-
-
-        # ----------------------------------------------------
-        # API
-        # ----------------------------------------------------
-
-        if caminho == "/api/status":
-
-            with lock_dados:
-
-                payload = {
-                    k: v
-                    for k, v in painel_dados.items()
-                    if k != "cofres_auditados_estado"
-                }
-
-            corpo = json.dumps(
-                payload,
-                ensure_ascii=False
-            ).encode("utf-8")
-
-            self.send_response(200)
-
-            self.send_header(
-                "Content-Type",
-                "application/json; charset=utf-8"
-            )
-
-            self.send_header(
-                "Content-Length",
-                str(len(corpo))
-            )
-
-            self.send_header(
-                "Cache-Control",
-                "no-store, no-cache, must-revalidate"
-            )
-
-            self.send_header(
-                "Pragma",
-                "no-cache"
-            )
-
-            self.send_header(
-                "X-Content-Type-Options",
-                "nosniff"
-            )
-
-            self.end_headers()
-
-            self.wfile.write(corpo)
-
-            return
-
-
-        # ----------------------------------------------------
-        # PAINEL PRINCIPAL
-        # ----------------------------------------------------
 
         corpo = HTML_PAINEL.encode(
             "utf-8"
@@ -1590,2065 +2022,80 @@ class ArenaHandler(
         )
 
         self.send_header(
-            "Content-Length",
-            str(len(corpo))
-        )
-
-        self.send_header(
             "Cache-Control",
-            "no-store, no-cache, must-revalidate"
-        )
-
-        self.send_header(
-            "Pragma",
-            "no-cache"
-        )
-
-        self.send_header(
-            "X-Content-Type-Options",
-            "nosniff"
-        )
-
-        self.send_header(
-            "Content-Disposition",
-            "inline"
+            "no-store"
         )
 
         self.end_headers()
 
-        self.wfile.write(corpo)
+        self.wfile.write(
+            corpo
+        )
 
-    def log_message(
-        self,
-        format,
-        *args
-    ):
-        pass
 
+# ============================================================
+# SERVIDOR
+# ============================================================
 
 def iniciar_servidor_web():
 
     porta = int(
-        os.getenv("PORT", "10000")
-    )
-
-    servidor = ThreadingHTTPServer(
-        ("0.0.0.0", porta),
-        ArenaHandler
-    )
-
-    print(
-        f"🌐 PAINEL WEB ATIVO: porta {porta}",
-        flush=True
-    )
-
-    print(
-        f"🌐 URL: /",
-        flush=True
-    )
-
-    print(
-        f"❤️ HEALTH: /health",
-        flush=True
-    )
-
-    servidor.serve_forever()
-
-
-# ============================================================
-# CARREGAMENTO DOS COFRES BEEF Y
-# ============================================================
-
-def carregar_cofres_base():
-
-    lista_est = []
-
-    url = (
-        "https://api.beefy.finance/vaults/base"
-    )
-
-    for tentativa in range(3):
-
-        try:
-
-            print(
-                f"🔎 Beefy Base: consulta "
-                f"{tentativa + 1}/3...",
-                flush=True
-            )
-
-            resp = requests.get(
-                url,
-                timeout=8
-            )
-
-            print(
-                f"🔎 Beefy Base HTTP: "
-                f"{resp.status_code}",
-                flush=True
-            )
-
-            if resp.status_code != 200:
-                time.sleep(0.5)
-                continue
-
-            dados = resp.json()
-
-            print(
-                f"🔎 Beefy Base retornou "
-                f"{len(dados)} registros.",
-                flush=True
-            )
-
-            for v in dados:
-
-                if (
-                    v.get("status") == "active"
-                    and v.get("strategy")
-                ):
-
-                    try:
-
-                        estrategia = (
-                            Web3.to_checksum_address(
-                                v["strategy"]
-                            )
-                        )
-
-                        lista_est.append(
-                            {
-                                "nome": v.get(
-                                    "name",
-                                    v.get(
-                                        "id",
-                                        estrategia
-                                    )
-                                ),
-                                "endereco": estrategia
-                            }
-                        )
-
-                    except Exception:
-                        continue
-
-            if lista_est:
-                break
-
-        except Exception as e:
-
-            print(
-                f"⚠️ Falha Beefy: {e}",
-                flush=True
-            )
-
-            time.sleep(0.5)
-
-    resultado = lista_est[
-        :LIMITE_COFRES
-    ]
-
-    print(
-        f"📦 Cofres Base carregados: "
-        f"{len(resultado)}",
-        flush=True
-    )
-
-    return resultado
-
-
-# ============================================================
-# GORJETA
-# ============================================================
-
-def obter_percentual_gorjeta(
-    lucro_antes_gorjeta_usd
-):
-
-    if (
-        lucro_antes_gorjeta_usd
-        <= LIMIAR_GORJETA_MICRO_USD
-    ):
-
-        return (
-            PERCENTUAL_GORJETA_MICRO,
-            "7,5"
-        )
-
-    if (
-        lucro_antes_gorjeta_usd
-        >= LIMIAR_GORJETA_ALTA_USD
-    ):
-
-        return (
-            PERCENTUAL_GORJETA_ALTA,
-            "22"
-        )
-
-    return (
-        PERCENTUAL_GORJETA_BASE,
-        "15"
-    )
-
-
-def calcular_gorjeta_dinamica_wei(
-    lucro_bruto_gas_usd,
-    gas_estimado,
-    preco_eth_usd
-):
-
-    pct_gorjeta, _ = (
-        obter_percentual_gorjeta(
-            lucro_bruto_gas_usd
+        os.getenv(
+            "PORT",
+            "10000"
         )
     )
-
-    orcamento_tip_usd = max(
-        0.001,
-        lucro_bruto_gas_usd
-        * pct_gorjeta
-    )
-
-    orcamento_tip_eth = (
-        orcamento_tip_usd
-        / max(preco_eth_usd, 1.0)
-    )
-
-    tip_per_gas_wei = int(
-        (
-            orcamento_tip_eth
-            * 1e18
-        )
-        / max(
-            1,
-            gas_estimado
-        )
-    )
-
-    min_wei = Web3.to_wei(
-        0.001,
-        "gwei"
-    )
-
-    max_wei = Web3.to_wei(
-        0.25,
-        "gwei"
-    )
-
-    return max(
-        min_wei,
-        min(
-            max_wei,
-            tip_per_gas_wei
-        )
-    )
-
-
-# ============================================================
-# BASE FEE
-# ============================================================
-
-def obter_base_fee(w3):
 
     try:
 
-        bloco = w3.eth.get_block(
-            "latest"
-        )
-
-        base_fee = bloco.get(
-            "baseFeePerGas"
-        )
-
-        if base_fee is not None:
-            return int(base_fee)
-
-    except Exception:
-        pass
-
-    return int(
-        w3.eth.gas_price
-    )
-
-
-# ============================================================
-# RESERVA DE GAS
-# ============================================================
-
-def verificar_reserva_gas_usd(
-    w3,
-    executor_addr,
-    preco_eth_usd
-):
-
-    if RESERVA_MINIMA_ETH_USD <= 0:
-        return
-
-    try:
-
-        saldo_eth_wei = (
-            w3.eth.get_balance(
-                executor_addr
-            )
-        )
-
-        saldo_eth_usd = (
-            float(
-                Web3.from_wei(
-                    saldo_eth_wei,
-                    "ether"
-                )
-            )
-            * preco_eth_usd
-        )
-
-        if (
-            saldo_eth_usd
-            < RESERVA_MINIMA_ETH_USD
-        ):
-
-            print(
-                f"⛽ Aviso Reserva ETH: "
-                f"saldo ~US$ "
-                f"{saldo_eth_usd:.2f} "
-                f"(reserva US$ "
-                f"{RESERVA_MINIMA_ETH_USD:.2f})",
-                flush=True
-            )
-
-    except Exception:
-        pass
-
-
-# ============================================================
-# AUTO REFILL
-# ============================================================
-
-def verificar_e_reabastecer_gas(w3):
-
-    if not MODO_ATIVO_ONCHAIN:
-        return
-
-    try:
-
-        conta = (
-            w3.eth.account.from_key(
-                PRIVATE_KEY
-            )
-        )
-
-        saldo_eth = (
-            w3.eth.get_balance(
-                conta.address
-            )
-        )
-
-        if saldo_eth >= SALDO_MINIMO_ETH:
-            return
-
-        weth_contrato = (
-            w3.eth.contract(
-                address=WETH_BASE_ADDR,
-                abi=ABI_WETH
-            )
-        )
-
-        saldo_weth = (
-            weth_contrato
-            .functions
-            .balanceOf(
-                conta.address
-            )
-            .call()
-        )
-
-        if (
-            saldo_weth
-            < MINIMO_WETH_UNWRAP
-        ):
-            return
-
-        necessario = max(
-            0,
-            SALDO_MINIMO_ETH
-            - saldo_eth
-        )
-
-        quantidade = min(
-            saldo_weth,
-            MAX_WETH_UNWRAP,
-            necessario
-        )
-
-        if (
-            quantidade
-            < MINIMO_WETH_UNWRAP
-        ):
-            return
-
-        base_fee = obter_base_fee(
-            w3
-        )
-
-        priority_fee = Web3.to_wei(
-            0.002,
-            "gwei"
-        )
-
-        with lock_nonce:
-
-            nonce = (
-                w3.eth.get_transaction_count(
-                    conta.address,
-                    "pending"
-                )
-            )
-
-            tx = (
-                weth_contrato
-                .functions
-                .withdraw(quantidade)
-                .build_transaction(
-                    {
-                        "from": conta.address,
-                        "nonce": nonce,
-                        "gas": 50000,
-                        "maxFeePerGas": int(
-                            base_fee
-                            * BASE_FEE_MULTIPLIER
-                            + priority_fee
-                        ),
-                        "maxPriorityFeePerGas":
-                            priority_fee,
-                        "chainId":
-                            CHAIN_ID
-                    }
-                )
-            )
-
-            assinada = (
-                w3.eth.account.sign_transaction(
-                    tx,
-                    PRIVATE_KEY
-                )
-            )
-
-            tx_hash = (
-                w3.eth.send_raw_transaction(
-                    assinada.raw_transaction
-                )
-            )
-
-        w3.eth.wait_for_transaction_receipt(
-            tx_hash,
-            timeout=TIMEOUT_TX_SEG
+        server = ThreadingHTTPServer(
+            (
+                "0.0.0.0",
+                porta
+            ),
+            ArenaHandler
         )
 
         print(
-            "⛽ Auto-Refill concluído: "
-            f"{Web3.from_wei(quantidade, 'ether'):.5f} "
-            "WETH convertidos em ETH!",
+            "==============================================",
             flush=True
         )
+
+        print(
+            "🌐 PAINEL WEB ATIVO",
+            flush=True
+        )
+
+        print(
+            f"🌐 Porta: {porta}",
+            flush=True
+        )
+
+        print(
+            "🌐 URL: /",
+            flush=True
+        )
+
+        print(
+            "❤️ HEALTH: /health",
+            flush=True
+        )
+
+        print(
+            "==============================================",
+            flush=True
+        )
+
+        server.serve_forever()
 
     except Exception as e:
 
         print(
-            f"⚠️ Falha no Auto-Refill de gas: {e}",
+            f"❌ FALHA NO PAINEL WEB: {e}",
             flush=True
         )
 
-
-# ============================================================
-# EXECUÇÃO REAL
-# ============================================================
-
-def executar_harvest_real(
-    w3,
-    contrato,
-    gas_estimado,
-    base_fee_wei,
-    priority_fee_wei
-):
-
-    conta = (
-        w3.eth.account.from_key(
-            PRIVATE_KEY
-        )
-    )
-
-    max_fee = int(
-        base_fee_wei
-        * BASE_FEE_MULTIPLIER
-        + priority_fee_wei
-    )
-
-    # --------------------------------------------------------
-    # VALIDAÇÃO FINAL ANTES DO ENVIO
-    # --------------------------------------------------------
-
-    try:
-
-        if contrato.functions.paused().call():
-            return (
-                False,
-                "",
-                0,
-                0,
-                "Contrato pausado na validação final."
-            )
-
-    except Exception as e:
-
-        return (
-            False,
-            "",
-            0,
-            0,
-            f"Falha lendo paused: {str(e)[:120]}"
-        )
-
-
-    try:
-
-        contrato.functions.harvest().call(
-            {
-                "from": conta.address
-            }
-        )
-
-    except Exception as e:
-
-        return (
-            False,
-            "",
-            0,
-            0,
-            "Simulação final reverteu: "
-            f"{str(e)[:120]}"
-        )
-
-
-    # --------------------------------------------------------
-    # NONCE + ENVIO
-    # --------------------------------------------------------
-
-    with lock_nonce:
-
-        try:
-
-            nonce = (
-                w3.eth.get_transaction_count(
-                    conta.address,
-                    "pending"
-                )
-            )
-
-        except Exception:
-
-            nonce = (
-                w3.eth.get_transaction_count(
-                    conta.address
-                )
-            )
-
-
-        tx = (
-            contrato
-            .functions
-            .harvest()
-            .build_transaction(
-                {
-                    "from":
-                        conta.address,
-
-                    "nonce":
-                        nonce,
-
-                    "gas":
-                        int(
-                            gas_estimado
-                            * 1.05
-                        ),
-
-                    "maxFeePerGas":
-                        max_fee,
-
-                    "maxPriorityFeePerGas":
-                        priority_fee_wei,
-
-                    "chainId":
-                        CHAIN_ID
-                }
-            )
-        )
-
-
-        assinada = (
-            w3.eth.account.sign_transaction(
-                tx,
-                PRIVATE_KEY
-            )
-        )
-
-
-        tx_hash = (
-            w3.eth.send_raw_transaction(
-                assinada.raw_transaction
-            )
-        )
-
-
-    hash_hex = tx_hash.hex()
-
-    print(
-        f"🚀 TX ENVIADA: {hash_hex}",
-        flush=True
-    )
-
-
-    # --------------------------------------------------------
-    # RECEIPT
-    # --------------------------------------------------------
-
-    try:
-
-        recibo = (
-            w3.eth.wait_for_transaction_receipt(
-                tx_hash,
-                timeout=TIMEOUT_TX_SEG
-            )
-        )
-
-        gas_used = int(
-            getattr(
-                recibo,
-                "gasUsed",
-                0
-            )
-        )
-
-        effective_gas_price = int(
-            getattr(
-                recibo,
-                "effectiveGasPrice",
-                max_fee
-            )
-        )
-
-        status_receipt = int(
-            recibo.status
-        )
-
-        return (
-            status_receipt == 1,
-            hash_hex,
-            gas_used,
-            effective_gas_price,
-            ""
-        )
-
-    except Exception as e:
-
-        return (
-            False,
-            hash_hex,
-            0,
-            0,
-            "Receipt pendente/timeout: "
-            f"{str(e)[:100]}"
-        )
-
-
-# ============================================================
-# SIMULAÇÃO DRY-RUN
-# ============================================================
-
-def simular_corrida_boca_cofre(
-    w3,
-    contrato,
-    executor_addr,
-    bloco_chegada,
-    last_harvest_antes,
-    taxa_rede_usd,
-    gorjeta_usd,
-    pct_label
-):
-
-    t0 = time.time()
-
-    try:
-
-        contrato.functions.harvest().call(
-            {
-                "from":
-                    executor_addr
-            }
-        )
-
-    except Exception:
-
-        return (
-            False,
-            "Chegou na boca, mas contrato "
-            "reverteria (sem liquidez)"
-        )
-
-    latencia_ms = int(
-        (time.time() - t0)
-        * 1000
-    )
-
-    bloco_alvo = (
-        bloco_chegada
-        + max(
-            0,
-            BLOCOS_ESPERA_CONFIRMACAO
-        )
-    )
-
-    while bloco_alvo > bloco_chegada:
-
-        try:
-
-            bloco_agora = (
-                w3.eth.block_number
-            )
-
-            if (
-                bloco_agora
-                >= bloco_alvo
-            ):
-                break
-
-        except Exception:
-            pass
-
-        time.sleep(0.25)
-
-    try:
-
-        last_harvest_depois = (
-            contrato
-            .functions
-            .lastHarvest()
-            .call()
-        )
-
-        reward_depois = (
-            contrato
-            .functions
-            .callReward()
-            .call()
-        )
-
-        if (
-            last_harvest_depois
-            > last_harvest_antes
-            or reward_depois == 0
-        ):
-
-            return (
-                False,
-                f"Concorrente levou antes "
-                f"do Bloco #{bloco_alvo}"
-            )
-
-        return (
-            True,
-            f"{latencia_ms}ms • "
-            f"Taxa Rede US$ "
-            f"{taxa_rede_usd:.3f} • "
-            f"Gorjeta {pct_label}% "
-            f"US$ {gorjeta_usd:.3f} • "
-            f"Livre até #{bloco_alvo}"
-        )
-
-    except Exception:
-
-        return (
-            False,
-            "Oscilação de leitura "
-            "no fechamento do bloco"
-        )
-
-
-# ============================================================
-# MOTOR PRINCIPAL
-# ============================================================
-
-def executar_motor():
-
-    w3 = Web3(
-        Web3.HTTPProvider(
-            RPC_BASE,
-            request_kwargs={
-                "timeout":
-                    TIMEOUT_RPC_SEG
-            }
-        )
-    )
-
-
-    # --------------------------------------------------------
-    # CONEXÃO
-    # --------------------------------------------------------
-
-    conectado = w3.is_connected()
-
-    print(
-        "🚀 BASE M2M ARENA",
-        flush=True
-    )
-
-    print(
-        (
-            "🔴 MODO REAL ON-CHAIN"
-            if MODO_ATIVO_ONCHAIN
-            else "🟡 MODO DRY-RUN"
-        ),
-        flush=True
-    )
-
-    print(
-        f"🌐 RPC: {RPC_BASE}",
-        flush=True
-    )
-
-    print(
-        f"🔗 Conectado à Base: {conectado}",
-        flush=True
-    )
-
-    if conectado:
-
-        try:
-
-            chain = (
-                w3.eth.chain_id
-            )
-
-            print(
-                f"⛓️ Chain ID confirmado: {chain}",
-                flush=True
-            )
-
-            if chain != CHAIN_ID:
-
-                print(
-                    f"❌ ERRO: Chain ID esperado "
-                    f"{CHAIN_ID}, recebido {chain}",
-                    flush=True
-                )
-
-                return
-
-        except Exception as e:
-
-            print(
-                f"❌ Falha lendo Chain ID: {e}",
-                flush=True
-            )
-
-            return
-
-
-    # --------------------------------------------------------
-    # CARTEIRA
-    # --------------------------------------------------------
-
-    executor_addr = (
-        ENDERECO_SIMULADOR
-    )
-
-    if MODO_ATIVO_ONCHAIN:
-
-        try:
-
-            conta = (
-                w3.eth.account.from_key(
-                    PRIVATE_KEY
-                )
-            )
-
-            executor_addr = (
-                conta.address
-            )
-
-        except Exception as e:
-
-            print(
-                f"❌ Private Key inválida: {e}",
-                flush=True
-            )
-
-            return
-
-
-    print(
-        f"🔐 Carteira: {executor_addr}",
-        flush=True
-    )
-
-
-    # --------------------------------------------------------
-    # SALDO
-    # --------------------------------------------------------
-
-    if conectado:
-
-        try:
-
-            saldo_eth = (
-                w3.eth.get_balance(
-                    executor_addr
-                )
-            )
-
-            print(
-                f"💰 Saldo ETH: "
-                f"{Web3.from_wei(saldo_eth, 'ether'):.8f}",
-                flush=True
-            )
-
-        except Exception as e:
-
-            print(
-                f"⚠️ Não consegui ler saldo: {e}",
-                flush=True
-            )
-
-
-    # --------------------------------------------------------
-    # COFRES
-    # --------------------------------------------------------
-
-    estrategias_base = (
-        carregar_cofres_base()
-    )
-
-
-    # --------------------------------------------------------
-    # PAINEL
-    # --------------------------------------------------------
-
-    with lock_dados:
-
-        painel_dados[
-            "conexao_base"
-        ] = conectado
-
-        painel_dados[
-            "cofres_monitorados"
-        ] = len(
-            estrategias_base
-        )
-
-        painel_dados[
-            "status"
-        ] = (
-            "Motor blindado ativo "
-            "(alvo: US$ 0.03 a US$ 1.50)..."
-        )
-
-
-    print(
-        f"📊 Painel iniciado na porta "
-        f"{os.getenv('PORT', '10000')}",
-        flush=True
-    )
-
-    print(
-        f"📦 Cofres Base carregados: "
-        f"{len(estrategias_base)}",
-        flush=True
-    )
-
-
-    obter_aba_diaria_sheets(
-        hora_brasilia_str(
-            "%Y-%m-%d"
-        )
-    )
-
-
-    # --------------------------------------------------------
-    # LOOP
-    # --------------------------------------------------------
-
-    ciclo = 0
-
-    ultima_op_ts = 0.0
-
-    indice_cofre = 0
-
-
-    while True:
-
-        ciclo += 1
-
-        inicio_ciclo = time.time()
-
-        agora_ts = int(
-            inicio_ciclo
-        )
-
-
-        verificar_virada_dia_brt(
-            hora_brasilia_str(
-                "%Y-%m-%d"
-            )
-        )
-
-
-        if circuito_bloqueado():
-
-            time.sleep(5)
-
-            continue
-
-
-        # ----------------------------------------------------
-        # PREÇO
-        # ----------------------------------------------------
-
-        preco_eth_usd = (
-            atualizar_preco_eth_usd()
-        )
-
-
-        # ----------------------------------------------------
-        # RECARREGA COFRES
-        # ----------------------------------------------------
-
-        if (
-            ciclo % 120 == 0
-            or not estrategias_base
-        ):
-
-            novos_cofres = (
-                carregar_cofres_base()
-            )
-
-            if novos_cofres:
-
-                estrategias_base = (
-                    novos_cofres
-                )
-
-                indice_cofre = (
-                    indice_cofre
-                    % max(
-                        1,
-                        len(
-                            estrategias_base
-                        )
-                    )
-                )
-
-                with lock_dados:
-
-                    painel_dados[
-                        "cofres_monitorados"
-                    ] = len(
-                        estrategias_base
-                    )
-
-
-        # ----------------------------------------------------
-        # GAS / REFILL
-        # ----------------------------------------------------
-
-        if ciclo % 25 == 0:
-
-            verificar_e_reabastecer_gas(
-                w3
-            )
-
-            if MODO_ATIVO_ONCHAIN:
-
-                verificar_reserva_gas_usd(
-                    w3,
-                    executor_addr,
-                    preco_eth_usd
-                )
-
-
-        # ----------------------------------------------------
-        # RPC
-        # ----------------------------------------------------
-
-        if not w3.is_connected():
-
-            with lock_dados:
-
-                painel_dados[
-                    "status"
-                ] = (
-                    "RPC desconectado. "
-                    "Tentando reconectar..."
-                )
-
-                painel_dados[
-                    "conexao_base"
-                ] = False
-
-            time.sleep(2)
-
-            continue
-
-
-        try:
-
-            bloco = (
-                w3.eth.block_number
-            )
-
-            gas_price_wei = (
-                obter_base_fee(w3)
-            )
-
-        except Exception as e:
-
-            print(
-                f"⚠️ Falha lendo bloco/gas: {e}",
-                flush=True
-            )
-
-            time.sleep(1)
-
-            continue
-
-
-        with lock_dados:
-
-            painel_dados[
-                "ciclo_atual"
-            ] = ciclo
-
-            painel_dados[
-                "bloco_atual"
-            ] = bloco
-
-            painel_dados[
-                "ultima_atualizacao"
-            ] = hora_brasilia_str(
-                "%H:%M:%S"
-            )
-
-            painel_dados[
-                "status"
-            ] = (
-                f"Varrendo faixa blindada "
-                f"no Bloco #{bloco}..."
-            )
-
-
-        total_cofres = len(
-            estrategias_base
-        )
-
-
-        if total_cofres == 0:
-
-            with lock_dados:
-
-                painel_dados[
-                    "status"
-                ] = (
-                    "ATENÇÃO: "
-                    "nenhum cofre Base carregado."
-                )
-
-            time.sleep(3)
-
-            continue
-
-
-        passos_no_ciclo = min(
-            total_cofres,
-            max(
-                1,
-                LIMITE_COFRES_POR_CICLO
-            )
-        )
-
-
-        # ====================================================
-        # VARREDURA
-        # ====================================================
-
-        for passo in range(
-            passos_no_ciclo
-        ):
-
-            if circuito_bloqueado():
-                break
-
-
-            if (
-                TEMPO_MAXIMO_CICLO_SEG > 0
-                and (
-                    time.time()
-                    - inicio_ciclo
-                )
-                >= TEMPO_MAXIMO_CICLO_SEG
-            ):
-                break
-
-
-            est = (
-                estrategias_base[
-                    indice_cofre
-                    % total_cofres
-                ]
-            )
-
-            indice_cofre = (
-                indice_cofre + 1
-            ) % total_cofres
-
-
-            # ------------------------------------------------
-            # ATUALIZA BLOCO PERIODICAMENTE
-            # ------------------------------------------------
-
-            if (
-                passo > 0
-                and passo % 20 == 0
-            ):
-
-                try:
-
-                    bloco = (
-                        w3.eth.block_number
-                    )
-
-                    gas_price_wei = (
-                        obter_base_fee(w3)
-                    )
-
-                    with lock_dados:
-
-                        painel_dados[
-                            "bloco_atual"
-                        ] = bloco
-
-                        painel_dados[
-                            "ultima_atualizacao"
-                        ] = (
-                            hora_brasilia_str(
-                                "%H:%M:%S"
-                            )
-                        )
-
-                        painel_dados[
-                            "status"
-                        ] = (
-                            f"Varrendo "
-                            f"{passo}/"
-                            f"{passos_no_ciclo}"
-                            f" • Bloco #{bloco}..."
-                        )
-
-                except Exception:
-                    pass
-
-
-            # ------------------------------------------------
-            # INTERVALO ENTRE ENVIO REAL
-            # NÃO ENTRE COFRES
-            # ------------------------------------------------
-
-            if (
-                MODO_ATIVO_ONCHAIN
-                and (
-                    time.time()
-                    - ultima_op_ts
-                )
-                < INTERVALO_ENTRE_OPS_SEG
-            ):
-
-                continue
-
-
-            if (
-                INTERVALO_VARREDURA_SEG
-                > 0
-            ):
-
-                time.sleep(
-                    INTERVALO_VARREDURA_SEG
-                )
-
-
-            endereco = est[
-                "endereco"
-            ]
-
-
-            try:
-
-                contrato = (
-                    w3.eth.contract(
-                        address=endereco,
-                        abi=ABI_ESTRATEGIA
-                    )
-                )
-
-
-                # ------------------------------------------------
-                # PAUSADO
-                # ------------------------------------------------
-
-                if (
-                    contrato
-                    .functions
-                    .paused()
-                    .call()
-                ):
-
-                    continue
-
-
-                # ------------------------------------------------
-                # LAST HARVEST
-                # ------------------------------------------------
-
-                last_harvest_atual = (
-                    contrato
-                    .functions
-                    .lastHarvest()
-                    .call()
-                )
-
-
-                # ------------------------------------------------
-                # EVITA PROCESSAMENTO DUPLO
-                # ------------------------------------------------
-
-                with lock_dados:
-
-                    auditado = (
-                        painel_dados[
-                            "cofres_auditados_estado"
-                        ].get(
-                            endereco
-                        )
-                    )
-
-
-                if (
-                    auditado
-                    == last_harvest_atual
-                ):
-
-                    continue
-
-
-                # ------------------------------------------------
-                # IDADE MÍNIMA
-                # ------------------------------------------------
-
-                idade_last_harvest = (
-                    agora_ts
-                    - int(
-                        last_harvest_atual
-                    )
-                )
-
-
-                if (
-                    idade_last_harvest
-                    < 600
-                ):
-
-                    continue
-
-
-                # ------------------------------------------------
-                # RECOMPENSA
-                # ------------------------------------------------
-
-                reward_wei = (
-                    contrato
-                    .functions
-                    .callReward()
-                    .call()
-                )
-
-
-                if reward_wei <= 0:
-
-                    continue
-
-
-                # ------------------------------------------------
-                # RECOMPENSA EM USD
-                # ------------------------------------------------
-
-                reward_usd_real = (
-                    (
-                        reward_wei
-                        / 1e18
-                    )
-                    * preco_eth_usd
-                    * DESCONTO_SLIPPAGE_REAL
-                )
-
-
-                # ------------------------------------------------
-                # TETO
-                # ------------------------------------------------
-
-                if (
-                    reward_usd_real
-                    > (
-                        TETO_ATAQUE_LUCRO_USD
-                        * 1.15
-                    )
-                ):
-
-                    continue
-
-
-                # ------------------------------------------------
-                # GAS ESTIMADO
-                # ------------------------------------------------
-
-                gas_estimado = (
-                    contrato
-                    .functions
-                    .harvest()
-                    .estimate_gas(
-                        {
-                            "from":
-                                executor_addr
-                        }
-                    )
-                )
-
-
-                custo_gas_base_usd = (
-                    (
-                        gas_price_wei
-                        * gas_estimado
-                    )
-                    / 1e18
-                    * preco_eth_usd
-                )
-
-
-                lucro_antes_gorjeta = (
-                    reward_usd_real
-                    - custo_gas_base_usd
-                )
-
-
-                # ------------------------------------------------
-                # FAIXA BLINDADA
-                # ------------------------------------------------
-
-                if (
-                    lucro_antes_gorjeta
-                    < MARGEM_MINIMA_LUCRO_USD
-                ):
-
-                    continue
-
-
-                if (
-                    lucro_antes_gorjeta
-                    > TETO_ATAQUE_LUCRO_USD
-                ):
-
-                    continue
-
-
-                # ------------------------------------------------
-                # GORJETA
-                # ------------------------------------------------
-
-                (
-                    _,
-                    pct_label
-                ) = obter_percentual_gorjeta(
-                    lucro_antes_gorjeta
-                )
-
-
-                priority_fee_wei = (
-                    calcular_gorjeta_dinamica_wei(
-                        lucro_antes_gorjeta,
-                        gas_estimado,
-                        preco_eth_usd
-                    )
-                )
-
-
-                gorjeta_usd = (
-                    (
-                        priority_fee_wei
-                        * gas_estimado
-                    )
-                    / 1e18
-                    * preco_eth_usd
-                )
-
-
-                custo_gas_total_usd = (
-                    custo_gas_base_usd
-                    + gorjeta_usd
-                )
-
-
-                lucro_liquido = (
-                    reward_usd_real
-                    - custo_gas_total_usd
-                )
-
-
-                # ------------------------------------------------
-                # FILTRO FINAL
-                # ------------------------------------------------
-
-                if (
-                    lucro_liquido
-                    < MARGEM_MINIMA_LUCRO_USD
-                ):
-
-                    continue
-
-
-                registrar_operacao_cb()
-
-
-                # =================================================
-                # REAL
-                # =================================================
-
-                if MODO_ATIVO_ONCHAIN:
-
-                    # Releitura imediatamente antes do envio
-                    try:
-
-                        if (
-                            contrato
-                            .functions
-                            .paused()
-                            .call()
-                        ):
-
-                            continue
-
-                        reward_final_wei = (
-                            contrato
-                            .functions
-                            .callReward()
-                            .call()
-                        )
-
-                        if (
-                            reward_final_wei
-                            <= 0
-                        ):
-
-                            continue
-
-                    except Exception as e:
-
-                        print(
-                            f"⚠️ Validação final falhou "
-                            f"{est['nome']}: "
-                            f"{str(e)[:100]}",
-                            flush=True
-                        )
-
-                        continue
-
-
-                    venceu, tx_hash, gas_used, eff_price, err_det = (
-                        executar_harvest_real(
-                            w3,
-                            contrato,
-                            gas_estimado,
-                            gas_price_wei,
-                            priority_fee_wei
-                        )
-                    )
-
-
-                    if (
-                        venceu
-                        and gas_used > 0
-                    ):
-
-                        # IMPORTANTE:
-                        # effectiveGasPrice já inclui a
-                        # prioridade efetivamente paga.
-                        # Não descontamos a gorjeta novamente.
-
-                        gas_real_total_usd = (
-                            (
-                                gas_used
-                                * eff_price
-                            )
-                            / 1e18
-                            * preco_eth_usd
-                        )
-
-                        lucro_liquido = max(
-                            0.0,
-                            reward_usd_real
-                            - gas_real_total_usd
-                        )
-
-                        custo_gas_efetivo = (
-                            gas_real_total_usd
-                        )
-
-                        mensagem = (
-                            f"TX "
-                            f"{tx_hash[:10]}..."
-                            f" • Gás Real US$ "
-                            f"{gas_real_total_usd:.3f}"
-                            f" • Gorjeta alvo "
-                            f"{pct_label}% US$ "
-                            f"{gorjeta_usd:.3f}"
-                        )
-
-                    else:
-
-                        perda_tx = 0.0
-
-                        if (
-                            gas_used > 0
-                            and eff_price > 0
-                        ):
-
-                            perda_tx = (
-                                (
-                                    gas_used
-                                    * eff_price
-                                )
-                                / 1e18
-                                * preco_eth_usd
-                            )
-
-
-                        if perda_tx > 0:
-
-                            registrar_perda_cb(
-                                perda_tx
-                            )
-
-
-                        # Timeout sem receipt não deve
-                        # automaticamente ser tratado
-                        # como revert confirmado.
-                        if (
-                            tx_hash
-                            and
-                            "timeout"
-                            in (
-                                err_det
-                                or ""
-                            ).lower()
-                        ):
-
-                            mensagem = (
-                                f"TX pendente "
-                                f"{tx_hash[:10]}..."
-                                f" • {err_det}"
-                            )
-
-                            custo_gas_efetivo = 0.0
-
-                        else:
-
-                            registrar_revert_cb()
-
-                            custo_gas_efetivo = (
-                                perda_tx
-                            )
-
-                            mensagem = (
-                                (
-                                    f"TX revertida "
-                                    f"{tx_hash[:10]}..."
-                                    f" • Perda US$ "
-                                    f"{perda_tx:.3f}"
-                                )
-                                if tx_hash
-                                else
-                                (
-                                    err_det
-                                    or
-                                    "Falha antes do envio"
-                                )
-                            )
-
-
-                # =================================================
-                # DRY-RUN
-                # =================================================
-
-                else:
-
-                    venceu, mensagem = (
-                        simular_corrida_boca_cofre(
-                            w3,
-                            contrato,
-                            executor_addr,
-                            bloco,
-                            last_harvest_atual,
-                            custo_gas_base_usd,
-                            gorjeta_usd,
-                            pct_label
-                        )
-                    )
-
-                    custo_gas_efetivo = (
-                        custo_gas_total_usd
-                        if venceu
-                        else
-                        (
-                            custo_gas_total_usd
-                            * 0.20
-                        )
-                    )
-
-
-                # =================================================
-                # RESULTADO
-                # =================================================
-
-                status_str = (
-                    "VITÓRIA"
-                    if venceu
-                    else "DERROTA"
-                )
-
-
-                ultima_op_ts = (
-                    time.time()
-                )
-
-
-                dt_brt = (
-                    agora_brasilia()
-                )
-
-                data_brt = (
-                    dt_brt.strftime(
-                        "%Y-%m-%d"
-                    )
-                )
-
-                hora_brt = (
-                    dt_brt.strftime(
-                        "%H:%M:%S"
-                    )
-                )
-
-
-                fundo_30_op = (
-                    round(
-                        lucro_liquido
-                        * PERCENTUAL_FUNDO_INFRA,
-                        4
-                    )
-                    if venceu
-                    else 0.0
-                )
-
-
-                livre_70_op = (
-                    round(
-                        lucro_liquido
-                        * PERCENTUAL_LUCRO_LIVRE,
-                        4
-                    )
-                    if venceu
-                    else 0.0
-                )
-
-
-                # =================================================
-                # ATUALIZA PAINEL
-                # =================================================
-
-                with lock_dados:
-
-                    if venceu:
-
-                        painel_dados[
-                            "cofres_auditados_estado"
-                        ][endereco] = (
-                            last_harvest_atual
-                        )
-
-
-                    painel_dados[
-                        "total_tentativas"
-                    ] += 1
-
-
-                    painel_dados[
-                        "gas_prioritario_total_usd"
-                    ] += (
-                        custo_gas_efetivo
-                    )
-
-
-                    if venceu:
-
-                        painel_dados[
-                            "vitorias"
-                        ] += 1
-
-
-                        painel_dados[
-                            "lucro_acumulado_usd"
-                        ] += (
-                            lucro_liquido
-                        )
-
-
-                        painel_dados[
-                            "lucro_acumulado_brl"
-                        ] = (
-                            painel_dados[
-                                "lucro_acumulado_usd"
-                            ]
-                            * COTACAO_BRL
-                        )
-
-
-                        painel_dados[
-                            "fundo_30_usd"
-                        ] = (
-                            painel_dados[
-                                "lucro_acumulado_usd"
-                            ]
-                            * PERCENTUAL_FUNDO_INFRA
-                        )
-
-
-                        painel_dados[
-                            "fundo_30_brl"
-                        ] = (
-                            painel_dados[
-                                "fundo_30_usd"
-                            ]
-                            * COTACAO_BRL
-                        )
-
-
-                        painel_dados[
-                            "livre_70_usd"
-                        ] = (
-                            painel_dados[
-                                "lucro_acumulado_usd"
-                            ]
-                            * PERCENTUAL_LUCRO_LIVRE
-                        )
-
-
-                        painel_dados[
-                            "livre_70_brl"
-                        ] = (
-                            painel_dados[
-                                "livre_70_usd"
-                            ]
-                            * COTACAO_BRL
-                        )
-
-                    else:
-
-                        painel_dados[
-                            "derrotas"
-                        ] += 1
-
-
-                    nova_op = {
-
-                        "hora":
-                            hora_brt,
-
-                        "bloco":
-                            bloco,
-
-                        "cofre":
-                            est["nome"],
-
-                        "status":
-                            status_str,
-
-                        "liquido":
-                            (
-                                round(
-                                    lucro_liquido,
-                                    4
-                                )
-                                if venceu
-                                else 0.0
-                            ),
-
-                        "liquido_brl":
-                            (
-                                round(
-                                    lucro_liquido
-                                    * COTACAO_BRL,
-                                    2
-                                )
-                                if venceu
-                                else 0.0
-                            ),
-
-                        "mensagem_disputa":
-                            mensagem
-                    }
-
-
-                    painel_dados[
-                        "operacoes"
-                    ].insert(
-                        0,
-                        nova_op
-                    )
-
-
-                    painel_dados[
-                        "operacoes"
-                    ] = (
-                        painel_dados[
-                            "operacoes"
-                        ][:50]
-                    )
-
-
-                # =================================================
-                # SHEETS
-                # =================================================
-
-                if venceu:
-
-                    resetar_reverts_cb()
-
-                    registrar_vitoria_sheets(
-                        data_brt,
-                        [
-                            data_brt,
-                            hora_brt,
-                            (
-                                "REAL"
-                                if MODO_ATIVO_ONCHAIN
-                                else "DRY-RUN"
-                            ),
-                            bloco,
-                            est["nome"],
-                            round(
-                                lucro_liquido,
-                                4
-                            ),
-                            round(
-                                lucro_liquido
-                                * COTACAO_BRL,
-                                2
-                            ),
-                            round(
-                                custo_gas_efetivo,
-                                4
-                            ),
-                            fundo_30_op,
-                            round(
-                                fundo_30_op
-                                * COTACAO_BRL,
-                                2
-                            ),
-                            livre_70_op,
-                            round(
-                                livre_70_op
-                                * COTACAO_BRL,
-                                2
-                            ),
-                            mensagem
-                        ]
-                    )
-
-
-                print(
-                    f"⚔️ [{status_str}] "
-                    f"{est['nome']} | "
-                    f"{mensagem}",
-                    flush=True
-                )
-
-
-            except Exception as e:
-
-                # Antes era simplesmente:
-                # except Exception:
-                #     continue
-                #
-                # Agora registramos o erro para
-                # descobrir por que determinado
-                # cofre não está passando.
-
-                print(
-                    f"⚠️ Cofre ignorado "
-                    f"{est.get('nome', endereco)}: "
-                    f"{str(e)[:160]}",
-                    flush=True
-                )
-
-                continue
-
-
-        # ====================================================
-        # FINAL DO CICLO
-        # ====================================================
-
-        duracao = (
-            time.time()
-            - inicio_ciclo
-        )
-
-
-        with lock_dados:
-
-            painel_dados[
-                "tempo_ultimo_ciclo"
-            ] = duracao
-
-            painel_dados[
-                "ultima_atualizacao"
-            ] = hora_brasilia_str(
-                "%H:%M:%S"
-            )
-
-            if not painel_dados[
-                "circuit_breaker"
-            ]:
-
-                painel_dados[
-                    "status"
-                ] = (
-                    "Faixa blindada ativa "
-                    "($0.03-$1.50) • "
-                    f"Ciclo em "
-                    f"{duracao:.1f}s"
-                )
-
-
-        if (
-            PAUSA_ENTRE_CICLOS_SEG
-            > 0
-        ):
-
-            time.sleep(
-                PAUSA_ENTRE_CICLOS_SEG
-            )
+        raise
 
 
 # ============================================================
@@ -3657,35 +2104,11 @@ def executar_motor():
 
 if __name__ == "__main__":
 
-    print(
-        "================================================",
-        flush=True
-    )
-
-    print(
-        "🚀 BASE M2M ARENA",
-        flush=True
-    )
-
-    print(
-        (
-            "🔴 MODO REAL ON-CHAIN"
-            if MODO_ATIVO_ONCHAIN
-            else "🟡 MODO DRY-RUN"
-        ),
-        flush=True
-    )
-
-    print(
-        "================================================",
-        flush=True
-    )
-
-    # Servidor do painel
-    threading.Thread(
+    thread_web = threading.Thread(
         target=iniciar_servidor_web,
         daemon=True
-    ).start()
+    )
 
-    # Motor
+    thread_web.start()
+
     executar_motor()
