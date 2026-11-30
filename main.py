@@ -15,6 +15,10 @@ from web3 import Web3
 
 CHAIN_ID = 8453
 NOME_REDE = "Base"
+ARQUIVO_QUARENTENA = os.getenv(
+    "ARQUIVO_QUARENTENA",
+    "quarentena_cofres.json"
+).strip()
 
 # ------------------------------------------------------------
 # MODO
@@ -52,7 +56,7 @@ COTACAO_BRL = float(
 
 # Margem líquida mínima exigida na simulação antes de aprovar
 MARGEM_MINIMA_LUCRO_USD = float(
-    os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.10")
+    os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.15")
 )
 
 # Teto de custo de operação (0 = sem teto fixo de custo, decide pelo lucro líquido)
@@ -65,9 +69,9 @@ TETO_ATAQUE_LUCRO_USD = float(
     os.getenv("TETO_ATAQUE_LUCRO_USD", "1.50")
 )
 
-# Desconto conservador na recompensa estimada (0.70 = considera só 70% do callReward)
+# Desconto conservador na recompensa estimada (0.50 = considera só 50% do callReward)
 DESCONTO_SLIPPAGE_REAL = float(
-    os.getenv("DESCONTO_SLIPPAGE_REAL", "0.70")
+    os.getenv("DESCONTO_SLIPPAGE_REAL", "0.50")
 )
 
 # Tempo (em minutos) que um cofre fica bloqueado após confirmar SEM lucro comprovado
@@ -341,15 +345,44 @@ painel_dados = {
 lock_dados = threading.Lock()
 lock_nonce = threading.Lock()
 
-# Mapa: chave_cofre -> timestamp_ate_quando_bloqueado (ou float('inf') se o dia todo)
-cofres_sem_lucro_bloqueados = {}
+_dia_ativo_brt = hora_brasilia_str("%Y-%m-%d")
+
+
+def _estado_quarentena_vazio(dia_str=None):
+    return {
+        "dia": dia_str or hora_brasilia_str("%Y-%m-%d"),
+        "cofres": {}
+    }
+
+
+def _carregar_quarentena_disco():
+    hoje = hora_brasilia_str("%Y-%m-%d")
+    estado = _estado_quarentena_vazio(hoje)
+    try:
+        if os.path.exists(ARQUIVO_QUARENTENA):
+            with open(ARQUIVO_QUARENTENA, "r", encoding="utf-8") as f:
+                bruto = json.load(f)
+            if isinstance(bruto, dict) and bruto.get("dia") == hoje and isinstance(bruto.get("cofres"), dict):
+                estado["cofres"] = bruto["cofres"]
+    except Exception as e:
+        print(f"⚠️ Aviso ao ler quarentena em disco: {e}", flush=True)
+    return estado
+
+
+def _salvar_quarentena_disco_sem_lock():
+    try:
+        with open(ARQUIVO_QUARENTENA, "w", encoding="utf-8") as f:
+            json.dump(cofres_sem_lucro_estado, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"⚠️ Aviso ao salvar quarentena em disco: {e}", flush=True)
+
+
+cofres_sem_lucro_estado = _carregar_quarentena_disco()
 
 _preco_eth_cache = {
     "valor": PRECO_ETH_USD,
     "timestamp": 0.0
 }
-
-_dia_ativo_brt = hora_brasilia_str("%Y-%m-%d")
 
 
 # ============================================================
@@ -392,25 +425,41 @@ def chave_cofre(nome, strategy_address):
 
 def bloquear_cofre_sem_lucro(nome, strategy_address):
     chave = chave_cofre(nome, strategy_address)
+    hoje = hora_brasilia_str("%Y-%m-%d")
     with lock_dados:
+        if cofres_sem_lucro_estado.get("dia") != hoje:
+            cofres_sem_lucro_estado["dia"] = hoje
+            cofres_sem_lucro_estado["cofres"] = {}
+
         if BLOQUEAR_COFRE_SEM_LUCRO_O_DIA_TODO:
-            cofres_sem_lucro_bloqueados[chave] = float("inf")
+            cofres_sem_lucro_estado["cofres"][chave] = "DIA_TODO"
         else:
-            cofres_sem_lucro_bloqueados[chave] = (
-                time.time() + max(1.0, BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS) * 60.0
-            )
+            expira = time.time() + max(1.0, BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS) * 60.0
+            cofres_sem_lucro_estado["cofres"][chave] = expira
+        _salvar_quarentena_disco_sem_lock()
 
 
 def cofre_bloqueado_por_falta_de_lucro(nome, strategy_address):
     chave = chave_cofre(nome, strategy_address)
+    hoje = hora_brasilia_str("%Y-%m-%d")
     agora = time.time()
     with lock_dados:
-        expira = cofres_sem_lucro_bloqueados.get(chave)
+        if cofres_sem_lucro_estado.get("dia") != hoje:
+            cofres_sem_lucro_estado["dia"] = hoje
+            cofres_sem_lucro_estado["cofres"] = {}
+            _salvar_quarentena_disco_sem_lock()
+            return False
+
+        cofres_map = cofres_sem_lucro_estado.get("cofres", {})
+        expira = cofres_map.get(chave)
         if expira is None:
             return False
-        if expira == float("inf") or agora < expira:
+        if expira == "DIA_TODO":
             return True
-        del cofres_sem_lucro_bloqueados[chave]
+        if isinstance(expira, (int, float)) and agora < expira:
+            return True
+        del cofres_map[chave]
+        _salvar_quarentena_disco_sem_lock()
         return False
 
 
@@ -426,7 +475,9 @@ def resetar_dia_se_necessario():
             painel_dados["operacoes_dia"] = 0
             painel_dados["reverts_consecutivos"] = 0
             painel_dados["circuit_breaker"] = False
-            cofres_sem_lucro_bloqueados.clear()
+            cofres_sem_lucro_estado["dia"] = hoje
+            cofres_sem_lucro_estado["cofres"] = {}
+            _salvar_quarentena_disco_sem_lock()
 
         _dia_ativo_brt = hoje
 
