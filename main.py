@@ -54,6 +54,15 @@ BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS = int(os.getenv("BLOQUEAR_COFRE_SEM_LUCRO_MINUT
 ARQUIVO_QUARENTENA = os.getenv("ARQUIVO_QUARENTENA", "quarentena_cofres.json").strip()
 
 # ------------------------------------------------------------
+# COFRES CONFIÁVEIS (10 CONFIRMAÇÕES BOAS)
+# ------------------------------------------------------------
+
+APENAS_COFRES_CONFIAVEIS = os.getenv("APENAS_COFRES_CONFIAVEIS", "false").strip().lower() == "true"
+CONFIRMACOES_PARA_CONFIAR = int(os.getenv("CONFIRMACOES_PARA_CONFIAR", "10"))
+ARQUIVO_COFRES_CONFIAVEIS = os.getenv("ARQUIVO_COFRES_CONFIAVEIS", "cofres_confiaveis.json").strip()
+COFRES_CONFIAVEIS_INICIAIS = set()
+
+# ------------------------------------------------------------
 # RATEIO CONTÁBIL
 # ------------------------------------------------------------
 
@@ -188,6 +197,7 @@ painel_dados = {
 lock_dados = threading.Lock()
 lock_nonce = threading.Lock()
 lock_quarentena = threading.Lock()
+lock_confiaveis = threading.Lock()
 
 _preco_eth_cache = {
     "valor": PRECO_ETH_USD,
@@ -196,6 +206,8 @@ _preco_eth_cache = {
 
 _dia_ativo_brt = hora_brasilia_str("%Y-%m-%d")
 _estado_quarentena = {}
+_cofres_confiaveis = set()
+_contagem_confirmacoes_boas = {}
 
 
 def carregar_quarentena_disco():
@@ -260,6 +272,55 @@ def limpar_falhas_cofre(endereco_estrategia):
             _estado_quarentena[chave]["falhas_sem_lucro"] = 0
             _estado_quarentena[chave]["bloqueado_ate"] = 0.0
     salvar_quarentena_disco()
+
+
+def carregar_cofres_confiaveis():
+    global _cofres_confiaveis
+    base = {x.strip().lower() for x in COFRES_CONFIAVEIS_INICIAIS if x.strip()}
+    try:
+        if os.path.exists(ARQUIVO_COFRES_CONFIAVEIS):
+            with open(ARQUIVO_COFRES_CONFIAVEIS, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+                if isinstance(dados, list):
+                    base.update(str(x).strip().lower() for x in dados if str(x).strip())
+    except Exception as e:
+        print(f"⚠️ Aviso ao carregar cofres confiáveis: {e}", flush=True)
+    with lock_confiaveis:
+        _cofres_confiaveis = base
+
+
+def salvar_cofres_confiaveis():
+    with lock_confiaveis:
+        lista = sorted(_cofres_confiaveis)
+    try:
+        with open(ARQUIVO_COFRES_CONFIAVEIS, "w", encoding="utf-8") as f:
+            json.dump(lista, f, indent=2)
+    except Exception as e:
+        print(f"⚠️ Aviso ao salvar cofres confiáveis: {e}", flush=True)
+
+
+def cofre_e_confiavel(endereco_estrategia):
+    chave = endereco_estrategia.strip().lower()
+    with lock_confiaveis:
+        return chave in _cofres_confiaveis
+
+
+def registrar_confirmacao_confiavel(endereco_estrategia, nome_cofre=""):
+    chave = endereco_estrategia.strip().lower()
+    promoveu = False
+    with lock_confiaveis:
+        qtd = _contagem_confirmacoes_boas.get(chave, 0) + 1
+        _contagem_confirmacoes_boas[chave] = qtd
+        if qtd >= CONFIRMACOES_PARA_CONFIAR and chave not in _cofres_confiaveis:
+            _cofres_confiaveis.add(chave)
+            promoveu = True
+    if promoveu:
+        salvar_cofres_confiaveis()
+        print(
+            f"⭐ COFRE CONFIÁVEL ({CONFIRMACOES_PARA_CONFIAR} confirmações): {nome_cofre} ({chave})",
+            flush=True,
+        )
+    return promoveu
 
 
 # ============================================================
@@ -630,6 +691,7 @@ def executar_dry_run(contrato, executor):
 
 def executar_motor():
     carregar_quarentena_disco()
+    carregar_cofres_confiaveis()
 
     print("=" * 56, flush=True)
     print("🚀 BASE M2M ARENA — ETH EM TEMPO REAL", flush=True)
@@ -704,6 +766,12 @@ def executar_motor():
                 strategy_address = Web3.to_checksum_address(strategy_raw)
             except Exception:
                 print(f"⚠️ Endereço inválido {nome}", flush=True)
+                continue
+
+            if APENAS_COFRES_CONFIAVEIS and not cofre_e_confiavel(strategy_address):
+                print(f"🔒 {nome}: fora da lista de cofres confiáveis", flush=True)
+                if INTERVALO_VARREDURA_SEG > 0:
+                    time.sleep(INTERVALO_VARREDURA_SEG)
                 continue
 
             try:
@@ -798,6 +866,7 @@ def executar_motor():
 
                 if lucro_real_usd > 0:
                     limpar_falhas_cofre(strategy_address)
+                    registrar_confirmacao_confiavel(strategy_address, nome)
                     with lock_dados:
                         painel_dados["vitorias"] += 1
                         painel_dados["lucro_acumulado_usd"] += lucro_real_usd
