@@ -43,15 +43,16 @@ MODO_ATIVO_ONCHAIN = bool(
 )
 
 # ------------------------------------------------------------
-# PARÂMETROS FINANCEIROS
+# PARÂMETROS FINANCEIROS E TRAVA DE LUCRO COMPROVADO
 # ------------------------------------------------------------
 
 COTACAO_BRL = float(
     os.getenv("COTACAO_BRL", "5.80")
 )
 
+# Margem líquida mínima exigida na simulação antes de aprovar
 MARGEM_MINIMA_LUCRO_USD = float(
-    os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.03")
+    os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.10")
 )
 
 # Teto de custo de operação (0 = sem teto fixo de custo, decide pelo lucro líquido)
@@ -64,9 +65,22 @@ TETO_ATAQUE_LUCRO_USD = float(
     os.getenv("TETO_ATAQUE_LUCRO_USD", "1.50")
 )
 
-# Desconto conservador de slippage / conversão na recompensa
+# Desconto conservador na recompensa estimada (0.70 = considera só 70% do callReward)
 DESCONTO_SLIPPAGE_REAL = float(
-    os.getenv("DESCONTO_SLIPPAGE_REAL", "0.85")
+    os.getenv("DESCONTO_SLIPPAGE_REAL", "0.70")
+)
+
+# Tempo (em minutos) que um cofre fica bloqueado após confirmar SEM lucro comprovado
+BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS = float(
+    os.getenv("BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS", "60.0")
+)
+
+# Se true, bloqueia o cofre pelo resto do dia após confirmar sem lucro comprovado
+BLOQUEAR_COFRE_SEM_LUCRO_O_DIA_TODO = (
+    os.getenv("BLOQUEAR_COFRE_SEM_LUCRO_O_DIA_TODO", "true")
+    .strip()
+    .lower()
+    == "true"
 )
 
 # Limite de perda diária
@@ -327,6 +341,9 @@ painel_dados = {
 lock_dados = threading.Lock()
 lock_nonce = threading.Lock()
 
+# Mapa: chave_cofre -> timestamp_ate_quando_bloqueado (ou float('inf') se o dia todo)
+cofres_sem_lucro_bloqueados = {}
+
 _preco_eth_cache = {
     "valor": PRECO_ETH_USD,
     "timestamp": 0.0
@@ -369,6 +386,34 @@ def registrar_log_operacao(
         )
 
 
+def chave_cofre(nome, strategy_address):
+    return f"{str(strategy_address).lower()}:{nome}"
+
+
+def bloquear_cofre_sem_lucro(nome, strategy_address):
+    chave = chave_cofre(nome, strategy_address)
+    with lock_dados:
+        if BLOQUEAR_COFRE_SEM_LUCRO_O_DIA_TODO:
+            cofres_sem_lucro_bloqueados[chave] = float("inf")
+        else:
+            cofres_sem_lucro_bloqueados[chave] = (
+                time.time() + max(1.0, BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS) * 60.0
+            )
+
+
+def cofre_bloqueado_por_falta_de_lucro(nome, strategy_address):
+    chave = chave_cofre(nome, strategy_address)
+    agora = time.time()
+    with lock_dados:
+        expira = cofres_sem_lucro_bloqueados.get(chave)
+        if expira is None:
+            return False
+        if expira == float("inf") or agora < expira:
+            return True
+        del cofres_sem_lucro_bloqueados[chave]
+        return False
+
+
 def resetar_dia_se_necessario():
     global _dia_ativo_brt
 
@@ -381,11 +426,12 @@ def resetar_dia_se_necessario():
             painel_dados["operacoes_dia"] = 0
             painel_dados["reverts_consecutivos"] = 0
             painel_dados["circuit_breaker"] = False
+            cofres_sem_lucro_bloqueados.clear()
 
         _dia_ativo_brt = hoje
 
         print(
-            "🌅 Novo dia: limites diários resetados.",
+            "🌅 Novo dia: limites diários e quarentena de cofres resetados.",
             flush=True
         )
 
@@ -728,17 +774,22 @@ def obter_call_reward_usd(
 
 
 # ============================================================
-# PRÉ-CHECAGEM (TRAVA DE CÁLCULO ANTES DE EXECUTAR)
+# PRÉ-CHECAGEM (TRAVA DE CÁLCULO E LUCRO COMPROVADO)
 # ============================================================
 
 def precheck_operacao(
     w3,
     contrato,
     executor,
-    nome
+    nome,
+    strategy_address
 ):
 
     try:
+
+        # 0. Cofre bloqueado por não ter comprovado lucro real antes?
+        if cofre_bloqueado_por_falta_de_lucro(nome, strategy_address):
+            return False, "BLOQUEADO_SEM_LUCRO_COMPROVADO"
 
         # 1. Pausado?
         pausado = contrato.functions.paused().call()
@@ -1356,7 +1407,8 @@ def executar_motor():
                     w3,
                     contrato,
                     executor,
-                    nome
+                    nome,
+                    strategy_address
                 )
 
                 if not ok:
@@ -1557,6 +1609,9 @@ def executar_motor():
                         painel_dados["perda_dia_usd"] += prejuizo_liquido
                         resultado_label = "SEM LUCRO COMPROVADO"
                         lucro_tabela = lucro_real_usd
+
+                if lucro_real_usd <= 0:
+                    bloquear_cofre_sem_lucro(nome, strategy_address)
 
                 print(
                     f"✅ TX CONFIRMADA {nome} | "
