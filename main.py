@@ -611,6 +611,16 @@ def executar_harvest_real(w3, contrato, contrato_weth, executor, strategy_addres
         custo_total_usd = calcular_custo_gas_usd(gas_estimado, max_fee, preco_eth)
         lucro_liq_final = recompensa_ajustada_usd - custo_total_usd
 
+        with lock_dados:
+            perda_atual_dia = float(painel_dados["perda_dia_usd"])
+
+        if (perda_atual_dia + custo_total_usd) > MAX_PERDA_DIARIA_USD:
+            acionar_circuit_breaker(f"teto diário de US${MAX_PERDA_DIARIA_USD:.2f} atingido")
+            return {
+                "status": "BLOQUEADA",
+                "motivo": f"TETO_DIARIO (${perda_atual_dia:.4f} + ${custo_total_usd:.4f})",
+            }
+
         if (
             (MAX_CUSTO_OPERACAO_USD > 0 and custo_total_usd > MAX_CUSTO_OPERACAO_USD)
             or lucro_liq_final < MARGEM_MINIMA_LUCRO_USD
@@ -1081,13 +1091,3 @@ def iniciar_servidor_web():
 if __name__ == "__main__":
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
     executar_motor()
-
-        with lock_dados:
-            perda_atual_dia = float(painel_dados["perda_dia_usd"])
-
-        if (perda_atual_dia + custo_total_usd) > MAX_PERDA_DIARIA_USD:
-            acionar_circuit_breaker(f"teto diário de US${MAX_PERDA_DIARIA_USD:.2f} atingido")
-            return {
-                "status": "BLOQUEADA",
-                "motivo": f"TETO_DIARIO_0_40 (${perda_atual_dia:.4f} + ${custo_total_usd:.4f})",
-            }
