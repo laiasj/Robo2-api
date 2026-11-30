@@ -2,1092 +2,4226 @@ import os
 import time
 import json
 import threading
+import traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone, timedelta
-
+from decimal import Decimal, InvalidOperation
 import requests
 from web3 import Web3
-
-
+from web3.exceptions import ContractLogicError, TimeExhausted
 # ============================================================
-# BASE M2M ARENA — PRODUÇÃO COM ETH EM TEMPO REAL E TRAVAS
+# BASE M2M ARENA — BOT BLINDADO
 # ============================================================
-
+#
+# IMPORTANTE:
+# - Nunca coloque PRIVATE_KEY diretamente neste arquivo.
+# - Use variável de ambiente.
+# - O modo real só é liberado quando:
+#       MODO_REAL=true
+#       CONFIRMAR_REAL=true
+#       PRIVATE_KEY configurada
+#
+# - O bot NÃO considera callReward() como lucro garantido.
+# - Depois da transação, mede o saldo real da carteira.
+# - Possui trava de gas, reserva, perda diária,
+#   quarentena, circuit breaker e revalidação.
+#
+# ============================================================
+# ============================================================
+# CONFIGURAÇÃO DA REDE
+# ============================================================
 CHAIN_ID = 8453
 NOME_REDE = "Base"
-
-# ------------------------------------------------------------
+RPC_BASE = os.getenv(
+    "RPC_BASE",
+    "https://mainnet.base.org"
+).strip()
+TIMEOUT_RPC_SEG = float(
+    os.getenv("TIMEOUT_RPC_SEG", "8")
+)
+TIMEOUT_TX_SEG = int(
+    os.getenv("TIMEOUT_TX_SEG", "60")
+)
+# ============================================================
 # MODO DE OPERAÇÃO
+# ============================================================
+MODO_REAL = (
+    os.getenv("MODO_REAL", "false")
+    .strip()
+    .lower()
+    == "true"
+)
+CONFIRMAR_REAL = (
+    os.getenv("CONFIRMAR_REAL", "false")
+    .strip()
+    .lower()
+    == "true"
+)
+PRIVATE_KEY = os.getenv(
+    "PRIVATE_KEY",
+    ""
+).strip()
+MODO_ATIVO_ONCHAIN = bool(
+    MODO_REAL
+    and CONFIRMAR_REAL
+    and PRIVATE_KEY
+)
+# ============================================================
+# PARÂMETROS FINANCEIROS
+# ============================================================
+COTACAO_BRL = float(
+    os.getenv("COTACAO_BRL", "5.80")
+)
+MARGEM_MINIMA_LUCRO_USD = float(
+    os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.30")
+)
+MAX_LUCRO_ESTIMADO_USD = float(
+    os.getenv("MAX_LUCRO_ESTIMADO_USD", "1.50")
+)
 # ------------------------------------------------------------
-
-MODO_REAL = os.getenv("MODO_REAL", "false").strip().lower() == "true"
-CONFIRMAR_REAL = os.getenv("CONFIRMAR_REAL", "false").strip().lower() == "true"
-PRIVATE_KEY = os.getenv("PRIVATE_KEY", "").strip()
-
-MODO_ATIVO_ONCHAIN = bool(MODO_REAL and CONFIRMAR_REAL and PRIVATE_KEY)
-
+# IMPORTANTE:
+# Antes o valor 0 podia significar "sem limite".
+# Nesta versão, zero NÃO libera operação.
 # ------------------------------------------------------------
-# PARÂMETROS FINANCEIROS E FILTROS
-# ------------------------------------------------------------
-
-COTACAO_BRL = float(os.getenv("COTACAO_BRL", "5.80"))
-MARGEM_MINIMA_LUCRO_USD = float(os.getenv("MARGEM_MINIMA_LUCRO_USD", "0.30"))
-MAX_LUCRO_ESTIMADO_USD = float(os.getenv("MAX_LUCRO_ESTIMADO_USD", "1.50"))
-MAX_CUSTO_OPERACAO_USD = float(os.getenv("MAX_CUSTO_OPERACAO_USD", "0.0"))
-DESCONTO_SLIPPAGE_REAL = float(os.getenv("DESCONTO_SLIPPAGE_REAL", "0.70"))
-MAX_PERDA_DIARIA_USD = float(os.getenv("MAX_PERDA_DIARIA_USD", "0.50"))
-RESERVA_MINIMA_ETH_USD = float(os.getenv("RESERVA_MINIMA_ETH_USD", "2.00"))
-
-# ------------------------------------------------------------
-# GORJETA EM GWEI (0.002 A 0.01 GWEI)
-# ------------------------------------------------------------
-
-GORJETA_GWEI = float(os.getenv("GORJETA_GWEI", "0.002"))
-GORJETA_MAX_GWEI = float(os.getenv("GORJETA_MAX_GWEI", "0.01"))
-
-# ------------------------------------------------------------
-# QUARENTENA NUMÉRICA PERSISTENTE
-# ------------------------------------------------------------
-
-MAX_FALHAS_SEM_LUCRO_COFRE = int(os.getenv("MAX_FALHAS_SEM_LUCRO_COFRE", "2"))
-BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS = int(os.getenv("BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS", "180"))
-ARQUIVO_QUARENTENA = os.getenv("ARQUIVO_QUARENTENA", "quarentena_cofres.json").strip()
-
-# ------------------------------------------------------------
-# COFRES CONFIÁVEIS (10 CONFIRMAÇÕES BOAS)
-# ------------------------------------------------------------
-
-APENAS_COFRES_CONFIAVEIS = os.getenv("APENAS_COFRES_CONFIAVEIS", "false").strip().lower() == "true"
-CONFIRMACOES_PARA_CONFIAR = int(os.getenv("CONFIRMACOES_PARA_CONFIAR", "10"))
-ARQUIVO_COFRES_CONFIAVEIS = os.getenv("ARQUIVO_COFRES_CONFIAVEIS", "cofres_confiaveis.json").strip()
-COFRES_CONFIAVEIS_INICIAIS = set()
-
-# ------------------------------------------------------------
-# RATEIO CONTÁBIL
-# ------------------------------------------------------------
-
+MAX_CUSTO_OPERACAO_USD = float(
+    os.getenv("MAX_CUSTO_OPERACAO_USD", "0.10")
+)
+if MAX_CUSTO_OPERACAO_USD <= 0:
+    MAX_CUSTO_OPERACAO_USD = 0.10
+MAX_PERDA_DIARIA_USD = float(
+    os.getenv("MAX_PERDA_DIARIA_USD", "0.50")
+)
+RESERVA_MINIMA_ETH_USD = float(
+    os.getenv("RESERVA_MINIMA_ETH_USD", "2.00")
+)
+# ============================================================
+# SEGURANÇA DE GAS
+# ============================================================
+GORJETA_GWEI = float(
+    os.getenv("GORJETA_GWEI", "0.002")
+)
+GORJETA_MAX_GWEI = float(
+    os.getenv("GORJETA_MAX_GWEI", "0.01")
+)
+MAX_GAS_PRICE_GWEI = float(
+    os.getenv("MAX_GAS_PRICE_GWEI", "0.05")
+)
+MAX_GAS_LIMIT = int(
+    os.getenv("MAX_GAS_LIMIT", "700000")
+)
+MARGEM_SEGURANCA_GAS = float(
+    os.getenv("MARGEM_SEGURANCA_GAS", "1.20")
+)
+# ============================================================
+# CALLREWARD / VERIFICAÇÃO REAL
+# ============================================================
+DESCONTO_SLIPPAGE_REAL = float(
+    os.getenv("DESCONTO_SLIPPAGE_REAL", "0.70")
+)
+MIN_CALLREWARD_REALIZACAO = float(
+    os.getenv("MIN_CALLREWARD_REALIZACAO", "0.50")
+)
+MIN_DIVERGENCIA_CALLREWARD_USD = float(
+    os.getenv(
+        "MIN_DIVERGENCIA_CALLREWARD_USD",
+        "0.02"
+    )
+)
+# ============================================================
+# QUARENTENA
+# ============================================================
+MAX_FALHAS_SEM_LUCRO_COFRE = int(
+    os.getenv(
+        "MAX_FALHAS_SEM_LUCRO_COFRE",
+        "2"
+    )
+)
+BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS = int(
+    os.getenv(
+        "BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS",
+        "180"
+    )
+)
+ARQUIVO_QUARENTENA = os.getenv(
+    "ARQUIVO_QUARENTENA",
+    "quarentena_cofres.json"
+).strip()
+# ============================================================
+# COFRES CONFIÁVEIS
+# ============================================================
+APENAS_COFRES_CONFIAVEIS = (
+    os.getenv(
+        "APENAS_COFRES_CONFIAVEIS",
+        "false"
+    )
+    .strip()
+    .lower()
+    == "true"
+)
+CONFIRMACOES_PARA_CONFIAR = int(
+    os.getenv(
+        "CONFIRMACOES_PARA_CONFIAR",
+        "10"
+    )
+)
+ARQUIVO_COFRES_CONFIAVEIS = os.getenv(
+    "ARQUIVO_COFRES_CONFIAVEIS",
+    "cofres_confiaveis.json"
+).strip()
+# ============================================================
+# RATEIO
+# ============================================================
 PERCENTUAL_FUNDO_INFRA = 0.30
 PERCENTUAL_LUCRO_LIVRE = 0.70
-
-# ------------------------------------------------------------
-# VELOCIDADE, RPC E SERVIDOR
-# ------------------------------------------------------------
-
-PORTA = int(os.getenv("PORT", "10000"))
-INTERVALO_ENTRE_OPS_SEG = float(os.getenv("INTERVALO_ENTRE_OPS_SEG", "1.0"))
-PAUSA_ENTRE_CICLOS_SEG = float(os.getenv("PAUSA_ENTRE_CICLOS_SEG", "1.0"))
-INTERVALO_VARREDURA_SEG = float(os.getenv("INTERVALO_VARREDURA_SEG", "0.05"))
-LIMITE_COFRES_POR_CICLO = int(os.getenv("LIMITE_COFRES_POR_CICLO", "134"))
-LIMITE_COFRES = int(os.getenv("LIMITE_COFRES", "500"))
-TIMEOUT_RPC_SEG = float(os.getenv("TIMEOUT_RPC_SEG", "6.0"))
-TIMEOUT_TX_SEG = int(os.getenv("TIMEOUT_TX_SEG", "45"))
-
-RPC_BASE = os.getenv("RPC_BASE", "https://mainnet.base.org").strip()
-BEEFY_URL = os.getenv("BEEFY_URL", "https://api.beefy.finance/vaults/base").strip()
-
-# ------------------------------------------------------------
-# PREÇO DO ETH EM TEMPO REAL
-# ------------------------------------------------------------
-
-PRICE_SOURCE = os.getenv("PRICE_SOURCE", "coinbase").strip().lower()
-PRECO_ETH_USD = float(os.getenv("PRECO_ETH_USD", "1666.89"))
-INTERVALO_PRECO_SEG = int(os.getenv("INTERVALO_PRECO_SEG", "60"))
-
-# ------------------------------------------------------------
-# ENDEREÇOS E ABIS
-# ------------------------------------------------------------
-
-WETH_BASE_ADDR = Web3.to_checksum_address("0x4200000000000000000000000000000000000006")
-ENDERECO_SIMULADOR = Web3.to_checksum_address("0x000000000000000000000000000000000000dEaD")
-
-_SALDO_MINIMO_ETH_ENV = os.getenv("SALDO_MINIMO_ETH", "").strip()
-SALDO_MINIMO_ETH_FIXO_WEI = (
-    Web3.to_wei(float(_SALDO_MINIMO_ETH_ENV), "ether") if _SALDO_MINIMO_ETH_ENV else None
+# ============================================================
+# VELOCIDADE
+# ============================================================
+PORTA = int(
+    os.getenv("PORT", "10000")
 )
-
-FUSO_BRASILIA = timezone(timedelta(hours=-3))
-
-
-def agora_brasilia():
-    return datetime.now(FUSO_BRASILIA)
-
-
-def hora_brasilia_str(formato="%H:%M:%S"):
-    return agora_brasilia().strftime(formato)
-
-
-def usd_brl(valor_usd):
-    return round(float(valor_usd) * COTACAO_BRL, 2)
-
-
-ABI_ESTRATEGIA = [
-    {
-        "inputs": [],
-        "name": "callReward",
-        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "lastHarvest",
-        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
-    {
-        "inputs": [],
-        "name": "paused",
-        "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
-        "stateMutability": "view",
-        "type": "function",
-    },
+INTERVALO_ENTRE_OPS_SEG = float(
+    os.getenv(
+        "INTERVALO_ENTRE_OPS_SEG",
+        "3.0"
+    )
+)
+PAUSA_ENTRE_CICLOS_SEG = float(
+    os.getenv(
+        "PAUSA_ENTRE_CICLOS_SEG",
+        "3.0"
+    )
+)
+INTERVALO_VARREDURA_SEG = float(
+    os.getenv(
+        "INTERVALO_VARREDURA_SEG",
+        "0.10"
+    )
+)
+LIMITE_COFRES_POR_CICLO = int(
+    os.getenv(
+        "LIMITE_COFRES_POR_CICLO",
+        "50"
+    )
+)
+LIMITE_COFRES = int(
+    os.getenv(
+        "LIMITE_COFRES",
+        "500"
+    )
+)
+# ============================================================
+# BEEFY
+# ============================================================
+BEEFY_URL = os.getenv(
+    "BEEFY_URL",
+    "https://api.beefy.finance/vaults/base"
+).strip()
+# ============================================================
+# PREÇO ETH
+# ============================================================
+PRICE_SOURCE = os.getenv(
+    "PRICE_SOURCE",
+    "coinbase"
+).strip().lower()
+PRECO_ETH_USD = float(
+    os.getenv(
+        "PRECO_ETH_USD",
+        "1666.89"
+    )
+)
+INTERVALO_PRECO_SEG = int(
+    os.getenv(
+        "INTERVALO_PRECO_SEG",
+        "60"
+    )
+)
+# ============================================================
+# ENDEREÇOS
+# ============================================================
+WETH_BASE_ADDR = Web3.to_checksum_address(
+    "0x4200000000000000000000000000000000000006"
+)
+ENDERECO_SIMULADOR = Web3.to_checksum_address(
+    "0x000000000000000000000000000000000000dEaD"
+)
+# ============================================================
+# SALDO MÍNIMO
+# ============================================================
+_SALDO_MINIMO_ETH_ENV = os.getenv(
+    "SALDO_MINIMO_ETH",
+    ""
+).strip()
+SALDO_MINIMO_ETH_FIXO_WEI = None
+if _SALDO_MINIMO_ETH_ENV:
+    try:
+        SALDO_MINIMO_ETH_FIXO_WEI = Web3.to_wei(
+            float(_SALDO_MINIMO_ETH_ENV),
+            "ether"
+        )
+    except Exception:
+        SALDO_MINIMO_ETH_FIXO_WEI = None
+# ============================================================
+# FUSO
+# ============================================================
+FUSO_BRASILIA = timezone(
+    timedelta(hours=-3)
+)
+# ============================================================
+# ABI MÍNIMA
+# ============================================================
+ABI_HARVEST = [
     {
         "inputs": [],
         "name": "harvest",
         "outputs": [],
         "stateMutability": "nonpayable",
         "type": "function",
-    },
+    }
 ]
-
-ABI_WETH = [
+ABI_CALL_REWARD = [
     {
-        "inputs": [{"internalType": "address", "name": "account", "type": "address"}],
-        "name": "balanceOf",
-        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+        "inputs": [],
+        "name": "callReward",
+        "outputs": [
+            {
+                "internalType": "uint256",
+                "name": "",
+                "type": "uint256",
+            }
+        ],
         "stateMutability": "view",
         "type": "function",
     }
 ]
-
-
-# ============================================================
-# ESTADO DO PAINEL E CONTROLES
-# ============================================================
-
-painel_dados = {
-    "status": "Iniciando motor com ETH em tempo real...",
-    "conexao_base": False,
-    "modo_operacao": "REAL BLINDADO" if MODO_ATIVO_ONCHAIN else "DRY-RUN BLINDADO",
-    "cofres_monitorados": 0,
-    "bloco_atual": 0,
-    "ciclo_atual": 0,
-    "tempo_ultimo_ciclo": 0.0,
-    "total_tentativas": 0,
-    "vitorias": 0,
-    "derrotas": 0,
-    "sem_lucro": 0,
-    "lucro_acumulado_usd": 0.0,
-    "lucro_acumulado_brl": 0.0,
-    "fundo_30_usd": 0.0,
-    "fundo_30_brl": 0.0,
-    "livre_70_usd": 0.0,
-    "livre_70_brl": 0.0,
-    "gas_total_usd": 0.0,
-    "perda_dia_usd": 0.0,
-    "operacoes_dia": 0,
-    "reverts_consecutivos": 0,
-    "circuit_breaker": False,
-    "preco_eth_usd": PRECO_ETH_USD,
-    "ultima_atualizacao": "--:--:--",
-    "operacoes": [],
-}
-
-lock_dados = threading.Lock()
-lock_nonce = threading.Lock()
-lock_quarentena = threading.Lock()
-lock_confiaveis = threading.Lock()
-
-_preco_eth_cache = {
-    "valor": PRECO_ETH_USD,
-    "timestamp": 0.0,
-}
-
-_dia_ativo_brt = hora_brasilia_str("%Y-%m-%d")
-_estado_quarentena = {}
-_cofres_confiaveis = set()
-_contagem_confirmacoes_boas = {}
-
-
-def carregar_quarentena_disco():
-    global _estado_quarentena
-    with lock_quarentena:
-        try:
-            if os.path.exists(ARQUIVO_QUARENTENA):
-                with open(ARQUIVO_QUARENTENA, "r", encoding="utf-8") as f:
-                    dados = json.load(f)
-                    if isinstance(dados, dict):
-                        _estado_quarentena = dados
-        except Exception as e:
-            print(f"⚠️ Aviso ao carregar quarentena: {e}", flush=True)
-            _estado_quarentena = {}
-
-
-def salvar_quarentena_disco():
-    with lock_quarentena:
-        try:
-            with open(ARQUIVO_QUARENTENA, "w", encoding="utf-8") as f:
-                json.dump(_estado_quarentena, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print(f"⚠️ Aviso ao salvar quarentena: {e}", flush=True)
-
-
-def cofre_esta_em_quarentena(endereco_estrategia):
-    chave = endereco_estrategia.lower()
-    agora = time.time()
-    with lock_quarentena:
-        item = _estado_quarentena.get(chave)
-        if not item:
-            return False, 0
-        bloqueado_ate = float(item.get("bloqueado_ate", 0.0))
-        if bloqueado_ate > agora:
-            restante_min = int((bloqueado_ate - agora) // 60) + 1
-            return True, restante_min
-        if bloqueado_ate > 0:
-            item["bloqueado_ate"] = 0.0
-            item["falhas_sem_lucro"] = 0
-        return False, 0
-
-
-def registrar_falha_sem_lucro_cofre(endereco_estrategia, nome_cofre):
-    chave = endereco_estrategia.lower()
-    agora = time.time()
-    with lock_quarentena:
-        item = _estado_quarentena.get(chave, {"nome": nome_cofre, "falhas_sem_lucro": 0, "bloqueado_ate": 0.0})
-        item["nome"] = nome_cofre
-        item["falhas_sem_lucro"] = int(item.get("falhas_sem_lucro", 0)) + 1
-        bloqueou = False
-        if item["falhas_sem_lucro"] >= MAX_FALHAS_SEM_LUCRO_COFRE:
-            item["bloqueado_ate"] = agora + (BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS * 60)
-            bloqueou = True
-    salvar_quarentena_disco()
-    return bloqueou, item["falhas_sem_lucro"]
-
-
-def limpar_falhas_cofre(endereco_estrategia):
-    chave = endereco_estrategia.lower()
-    with lock_quarentena:
-        if chave in _estado_quarentena:
-            _estado_quarentena[chave]["falhas_sem_lucro"] = 0
-            _estado_quarentena[chave]["bloqueado_ate"] = 0.0
-    salvar_quarentena_disco()
-
-
-def carregar_cofres_confiaveis():
-    global _cofres_confiaveis
-    base = {x.strip().lower() for x in COFRES_CONFIAVEIS_INICIAIS if x.strip()}
-    try:
-        if os.path.exists(ARQUIVO_COFRES_CONFIAVEIS):
-            with open(ARQUIVO_COFRES_CONFIAVEIS, "r", encoding="utf-8") as f:
-                dados = json.load(f)
-                if isinstance(dados, list):
-                    base.update(str(x).strip().lower() for x in dados if str(x).strip())
-    except Exception as e:
-        print(f"⚠️ Aviso ao carregar cofres confiáveis: {e}", flush=True)
-    with lock_confiaveis:
-        _cofres_confiaveis = base
-
-
-def salvar_cofres_confiaveis():
-    with lock_confiaveis:
-        lista = sorted(_cofres_confiaveis)
-    try:
-        with open(ARQUIVO_COFRES_CONFIAVEIS, "w", encoding="utf-8") as f:
-            json.dump(lista, f, indent=2)
-    except Exception as e:
-        print(f"⚠️ Aviso ao salvar cofres confiáveis: {e}", flush=True)
-
-
-def cofre_e_confiavel(endereco_estrategia):
-    chave = endereco_estrategia.strip().lower()
-    with lock_confiaveis:
-        return chave in _cofres_confiaveis
-
-
-def registrar_confirmacao_confiavel(endereco_estrategia, nome_cofre=""):
-    chave = endereco_estrategia.strip().lower()
-    promoveu = False
-    with lock_confiaveis:
-        qtd = _contagem_confirmacoes_boas.get(chave, 0) + 1
-        _contagem_confirmacoes_boas[chave] = qtd
-        if qtd >= CONFIRMACOES_PARA_CONFIAR and chave not in _cofres_confiaveis:
-            _cofres_confiaveis.add(chave)
-            promoveu = True
-    if promoveu:
-        salvar_cofres_confiaveis()
-        print(
-            f"⭐ COFRE CONFIÁVEL ({CONFIRMACOES_PARA_CONFIAR} confirmações): {nome_cofre} ({chave})",
-            flush=True,
-        )
-    return promoveu
-
-
-# ============================================================
-# UTILITÁRIOS E PREÇO DO ETH EM TEMPO REAL
-# ============================================================
-
-def registrar_status(texto):
-    with lock_dados:
-        painel_dados["status"] = texto
-        painel_dados["ultima_atualizacao"] = hora_brasilia_str()
-
-
-def registrar_log_operacao(nome, resultado, lucro_usd=0.0, detalhes=""):
-    item = {
-        "hora": hora_brasilia_str(),
-        "cofre": nome,
-        "resultado": resultado,
-        "lucro_usd": round(float(lucro_usd), 6),
-        "detalhes": detalhes,
+ABI_PAUSED = [
+    {
+        "inputs": [],
+        "name": "paused",
+        "outputs": [
+            {
+                "internalType": "bool",
+                "name": "",
+                "type": "bool",
+            }
+        ],
+        "stateMutability": "view",
+        "type": "function",
     }
-    with lock_dados:
-        painel_dados["operacoes"].insert(0, item)
-        painel_dados["operacoes"] = painel_dados["operacoes"][:100]
-        painel_dados["ultima_atualizacao"] = hora_brasilia_str()
-
-
-def resetar_dia_se_necessario():
-    global _dia_ativo_brt
-    hoje = hora_brasilia_str("%Y-%m-%d")
-    if hoje != _dia_ativo_brt:
-        with lock_dados:
-            painel_dados["perda_dia_usd"] = 0.0
-            painel_dados["operacoes_dia"] = 0
-            painel_dados["reverts_consecutivos"] = 0
-            painel_dados["circuit_breaker"] = False
-        _dia_ativo_brt = hoje
-        print("🌅 Novo dia BRT: limites diários resetados.", flush=True)
-
-
-def acionar_circuit_breaker(motivo):
-    with lock_dados:
-        painel_dados["circuit_breaker"] = True
-        painel_dados["status"] = f"🛑 CIRCUIT BREAKER: {motivo}"
-        painel_dados["ultima_atualizacao"] = hora_brasilia_str()
-    print(f"🛑 CIRCUIT BREAKER ATIVADO: {motivo}", flush=True)
-
-
+]
+ABI_ERC20_BALANCE = [
+    {
+        "constant": True,
+        "inputs": [
+            {
+                "name": "account",
+                "type": "address",
+            }
+        ],
+        "name": "balanceOf",
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256",
+            }
+        ],
+        "payable": False,
+        "stateMutability": "view",
+        "type": "function",
+    }
+]
+# ============================================================
+# ESTADO GLOBAL
+# ============================================================
+w3 = None
+CONTA = None
+preco_eth_usd_cache = PRECO_ETH_USD
+ultima_atualizacao_preco = 0.0
+rodando = True
+circuit_breaker = False
+ultima_data_brt = None
+lucro_acumulado_usd = 0.0
+gas_total_usd = 0.0
+perda_diaria_usd = 0.0
+operacoes = []
+estado_cofres = {}
+_lock = threading.Lock()
+tx_pendente = None
+_contagem_confirmacoes_boas = {}
+# ============================================================
+# FUNÇÕES BÁSICAS
+# ============================================================
+def agora_utc():
+    return datetime.now(timezone.utc)
+def agora_brt():
+    return datetime.now(FUSO_BRASILIA)
+def timestamp():
+    return agora_brt().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+def log(msg):
+    print(
+        f"[{timestamp()}] {msg}",
+        flush=True
+    )
+def usd(valor):
+    try:
+        return f"${float(valor):.4f}"
+    except Exception:
+        return "$0.0000"
+def wei_para_eth(valor):
+    return float(
+        Web3.from_wei(
+            int(valor),
+            "ether"
+        )
+    )
+def eth_para_usd(valor_eth):
+    return (
+        float(valor_eth)
+        * float(preco_eth_usd_cache)
+    )
+def gwei_para_wei(valor_gwei):
+    return Web3.to_wei(
+        float(valor_gwei),
+        "gwei"
+    )
+# ============================================================
+# CONEXÃO WEB3
+# ============================================================
+def conectar_web3():
+    global w3
+    try:
+        w3 = Web3(
+            Web3.HTTPProvider(
+                RPC_BASE,
+                request_kwargs={
+                    "timeout": TIMEOUT_RPC_SEG
+                }
+            )
+        )
+        if not w3.is_connected():
+            raise RuntimeError(
+                "RPC não conectado"
+            )
+        chain_id = w3.eth.chain_id
+        if int(chain_id) != CHAIN_ID:
+            raise RuntimeError(
+                f"Chain ID incorreto: {chain_id}"
+            )
+        log(
+            f"RPC conectado | "
+            f"rede={NOME_REDE} | "
+            f"chain_id={chain_id}"
+        )
+        return True
+    except Exception as e:
+        log(
+            f"ERRO RPC: {type(e).__name__}: {e}"
+        )
+        w3 = None
+        return False
+# ============================================================
+# CONTA
+# ============================================================
+def carregar_conta():
+    global CONTA
+    if not PRIVATE_KEY:
+        CONTA = None
+        log(
+            "PRIVATE_KEY não configurada."
+        )
+        return False
+    try:
+        conta = w3.eth.account.from_key(
+            PRIVATE_KEY
+        )
+        CONTA = Web3.to_checksum_address(
+            conta.address
+        )
+        log(
+            f"Carteira carregada: {CONTA}"
+        )
+        return True
+    except Exception as e:
+        CONTA = None
+        log(
+            f"ERRO ao carregar carteira: "
+            f"{type(e).__name__}: {e}"
+        )
+        return False
+# ============================================================
+# VERIFICAÇÃO DE SALDO
+# ============================================================
+def obter_saldo_eth_wei():
+    if not w3 or not CONTA:
+        return 0
+    try:
+        return int(
+            w3.eth.get_balance(CONTA)
+        )
+    except Exception as e:
+        log(
+            f"Erro ao consultar saldo ETH: {e}"
+        )
+        return 0
+def obter_saldo_eth():
+    return wei_para_eth(
+        obter_saldo_eth_wei()
+    )
+def obter_saldo_weth_wei():
+    if not w3 or not CONTA:
+        return 0
+    try:
+        contrato = w3.eth.contract(
+            address=WETH_BASE_ADDR,
+            abi=ABI_ERC20_BALANCE
+        )
+        return int(
+            contrato.functions.balanceOf(
+                CONTA
+            ).call()
+        )
+    except Exception as e:
+        log(
+            f"Erro ao consultar WETH: {e}"
+        )
+        return 0
+def obter_saldo_weth():
+    return wei_para_eth(
+        obter_saldo_weth_wei()
+    )
+def saldo_total_eth_equivalente():
+    return (
+        obter_saldo_eth()
+        + obter_saldo_weth()
+    )
+# ============================================================
+# PREÇO DO ETH
+# ============================================================
 def obter_preco_eth_usd():
+    global preco_eth_usd_cache
+    global ultima_atualizacao_preco
     agora = time.time()
     if (
-        agora - _preco_eth_cache["timestamp"] < INTERVALO_PRECO_SEG
-        and _preco_eth_cache["valor"] > 0
+        agora - ultima_atualizacao_preco
+        < INTERVALO_PRECO_SEG
     ):
-        return _preco_eth_cache["valor"]
-
+        return preco_eth_usd_cache
     try:
-        if PRICE_SOURCE == "coinbase":
-            r = requests.get(
-                "https://api.coinbase.com/v2/prices/ETH-USD/spot",
-                timeout=5,
+        url = (
+            "https://api.coinbase.com/v2/prices/"
+            "ETH-USD/spot"
+        )
+        resposta = requests.get(
+            url,
+            timeout=5
+        )
+        resposta.raise_for_status()
+        dados = resposta.json()
+        preco = float(
+            dados["data"]["amount"]
+        )
+        if preco > 0:
+            preco_eth_usd_cache = preco
+            ultima_atualizacao_preco = agora
+        return preco_eth_usd_cache
+    except Exception as e:
+        log(
+            f"Falha ao atualizar preço ETH: {e}"
+        )
+        return preco_eth_usd_cache
+# ============================================================
+# RESERVA DE ETH
+# ============================================================
+def saldo_reserva_suficiente(
+    saldo_eth_wei=None
+):
+    if saldo_eth_wei is None:
+        saldo_eth_wei = (
+            obter_saldo_eth_wei()
+        )
+    saldo_eth_usd = eth_para_usd(
+        wei_para_eth(
+            saldo_eth_wei
+        )
+    )
+    reserva = (
+        SALDO_MINIMO_ETH_FIXO_WEI
+        if SALDO_MINIMO_ETH_FIXO_WEI
+        is not None
+        else Web3.to_wei(
+            RESERVA_MINIMA_ETH_USD
+            / max(preco_eth_usd_cache, 1),
+            "ether"
+        )
+    )
+    reserva_eth_usd = eth_para_usd(
+        wei_para_eth(reserva)
+    )
+    return (
+        saldo_eth_usd >= reserva_eth_usd
+    )
+
+# ============================================================
+# CONTROLE DE ESTADO / CIRCUIT BREAKER
+# ============================================================
+def ativar_circuit_breaker(motivo):
+    global circuit_breaker
+    with _lock:
+        if not circuit_breaker:
+            circuit_breaker = True
+    log(
+        "🚨 CIRCUIT BREAKER ATIVADO"
+    )
+    log(
+        f"Motivo: {motivo}"
+    )
+def verificar_circuit_breaker():
+    return bool(circuit_breaker)
+def resetar_dia_se_necessario():
+    global ultima_data_brt
+    global perda_diaria_usd
+    data_atual = agora_brt().date()
+    with _lock:
+        if ultima_data_brt is None:
+            ultima_data_brt = data_atual
+            return
+        if data_atual != ultima_data_brt:
+            ultima_data_brt = data_atual
+            perda_diaria_usd = 0.0
+            log(
+                "Novo dia detectado."
             )
-            r.raise_for_status()
-            valor = float(r.json()["data"]["amount"])
-            if valor > 0:
-                _preco_eth_cache["valor"] = valor
-                _preco_eth_cache["timestamp"] = agora
-                with lock_dados:
-                    painel_dados["preco_eth_usd"] = valor
-                return valor
-
-        return _preco_eth_cache["valor"]
-
-    except Exception as e:
-        print(f"⚠️ Falha preço ETH (mantendo cache/fallback): {e}", flush=True)
-        return _preco_eth_cache["valor"]
-
-
+            log(
+                "Perda diária reiniciada."
+            )
+def registrar_perda_diaria(valor_usd):
+    global perda_diaria_usd
+    if valor_usd <= 0:
+        return
+    with _lock:
+        perda_diaria_usd += float(valor_usd)
+        perda_atual = perda_diaria_usd
+    log(
+        f"Perda diária acumulada: "
+        f"{usd(perda_atual)}"
+    )
+    if (
+        perda_atual >= MAX_PERDA_DIARIA_USD
+    ):
+        ativar_circuit_breaker(
+            "limite de perda diária atingido"
+        )
 # ============================================================
-# RPC E COFRES
+# REGISTRO DE OPERAÇÕES
 # ============================================================
-
-def criar_web3():
-    provider = Web3.HTTPProvider(RPC_BASE, request_kwargs={"timeout": TIMEOUT_RPC_SEG})
-    w3 = Web3(provider)
-    if not w3.is_connected():
-        raise RuntimeError("Não foi possível conectar à Base.")
-    chain_id = int(w3.eth.chain_id)
-    if chain_id != CHAIN_ID:
-        raise RuntimeError(f"Chain ID incorreto: {chain_id}")
-    with lock_dados:
-        painel_dados["conexao_base"] = True
-    return w3
-
-
-def carregar_cofres_base():
-    for tentativa in range(1, 4):
-        try:
-            print(f"🔎 Beefy Base: consulta {tentativa}/3...", flush=True)
-            r = requests.get(BEEFY_URL, timeout=15)
-            r.raise_for_status()
-            dados = r.json()
-            cofres = []
-            for item in dados:
-                status = str(item.get("status", "")).strip().lower()
-                if status in {"eol", "paused", "closed", "inactive"}:
-                    continue
-                if item.get("active") is False:
-                    continue
-                if not item.get("strategy"):
-                    continue
-                cofres.append(item)
-                if len(cofres) >= LIMITE_COFRES:
-                    break
-            print(f"📦 Cofres Base carregados: {len(cofres)}", flush=True)
-            return cofres
-        except Exception as e:
-            print(f"⚠️ Erro carregando cofres: {e}", flush=True)
-            time.sleep(2)
-    return []
-
-
+def registrar_operacao(
+    cofre,
+    status,
+    detalhes="",
+    lucro_usd=0.0,
+    gas_usd=0.0,
+    tx_hash=""
+):
+    global lucro_acumulado_usd
+    global gas_total_usd
+    registro = {
+        "timestamp": timestamp(),
+        "cofre": cofre,
+        "status": status,
+        "detalhes": detalhes,
+        "lucro_usd": round(
+            float(lucro_usd),
+            8
+        ),
+        "gas_usd": round(
+            float(gas_usd),
+            8
+        ),
+        "tx_hash": tx_hash,
+    }
+    with _lock:
+        operacoes.append(registro)
+        if len(operacoes) > 200:
+            del operacoes[
+                :-200
+            ]
+        if lucro_usd > 0:
+            lucro_acumulado_usd += (
+                float(lucro_usd)
+            )
+        if gas_usd > 0:
+            gas_total_usd += (
+                float(gas_usd)
+            )
+    log(
+        f"{status} | "
+        f"cofre={cofre} | "
+        f"lucro={usd(lucro_usd)} | "
+        f"gas={usd(gas_usd)} | "
+        f"{detalhes}"
+    )
 # ============================================================
-# GORJETA, GÁS E SALDOS (ETH + WETH)
+# JSON SEGURO
 # ============================================================
-
-def obter_prioridade_gwei(lucro_estimado_usd=0.0):
-    g_min = max(0.0, GORJETA_GWEI)
-    g_max = max(g_min, GORJETA_MAX_GWEI)
-    if lucro_estimado_usd >= 0.60:
-        g_escolhido = g_max
-    elif lucro_estimado_usd >= 0.25:
-        g_escolhido = g_min + ((g_max - g_min) * 0.5)
-    else:
-        g_escolhido = g_min
-    return Web3.to_wei(g_escolhido, "gwei"), g_escolhido
-
-
-def calcular_gorjeta_gwei_usd(gas_estimado, prioridade_wei, preco_eth_usd):
-    gorjeta_eth = (gas_estimado * prioridade_wei) / 10**18
-    return gorjeta_eth * preco_eth_usd
-
-
-def obter_base_fee(w3):
-    bloco = w3.eth.get_block("latest")
-    base_fee = bloco.get("baseFeePerGas")
-    if base_fee is None:
-        return int(w3.eth.gas_price)
-    return int(base_fee)
-
-
-def calcular_custo_gas_usd(gas_estimado, max_fee_per_gas, preco_eth_usd):
-    custo_wei = gas_estimado * max_fee_per_gas
-    return (custo_wei / 10**18) * preco_eth_usd
-
-
-def saldo_eth_usd(w3, endereco, preco_eth=None):
-    saldo_wei = w3.eth.get_balance(endereco)
-    preco = preco_eth if preco_eth is not None else obter_preco_eth_usd()
-    return (saldo_wei / 10**18) * preco
-
-
-def saldo_minimo_eth_wei(preco_eth=None):
-    if SALDO_MINIMO_ETH_FIXO_WEI is not None:
-        return SALDO_MINIMO_ETH_FIXO_WEI
-    preco = max(preco_eth if preco_eth is not None else obter_preco_eth_usd(), 1.0)
-    return Web3.to_wei(RESERVA_MINIMA_ETH_USD / preco, "ether")
-
-
-def ler_saldos_eth_weth_wei(w3, endereco, contrato_weth):
-    eth_wei = int(w3.eth.get_balance(endereco))
+def carregar_json_seguro(
+    caminho,
+    padrao
+):
     try:
-        weth_wei = int(contrato_weth.functions.balanceOf(endereco).call())
+        if not os.path.exists(caminho):
+            return padrao
+        with open(
+            caminho,
+            "r",
+            encoding="utf-8"
+        ) as arquivo:
+            dados = json.load(arquivo)
+        return dados
+    except Exception as e:
+        log(
+            f"Falha ao carregar {caminho}: "
+            f"{type(e).__name__}: {e}"
+        )
+        return padrao
+def salvar_json_seguro(
+    caminho,
+    dados
+):
+    temporario = (
+        caminho + ".tmp"
+    )
+    try:
+        with open(
+            temporario,
+            "w",
+            encoding="utf-8"
+        ) as arquivo:
+            json.dump(
+                dados,
+                arquivo,
+                ensure_ascii=False,
+                indent=2
+            )
+        os.replace(
+            temporario,
+            caminho
+        )
+        return True
+    except Exception as e:
+        log(
+            f"Falha ao salvar {caminho}: "
+            f"{type(e).__name__}: {e}"
+        )
+        try:
+            if os.path.exists(
+                temporario
+            ):
+                os.remove(
+                    temporario
+                )
+        except Exception:
+            pass
+        return False
+# ============================================================
+# QUARENTENA
+# ============================================================
+def carregar_quarentena():
+    global estado_cofres
+    dados = carregar_json_seguro(
+        ARQUIVO_QUARENTENA,
+        {}
+    )
+    if not isinstance(
+        dados,
+        dict
+    ):
+        dados = {}
+    with _lock:
+        estado_cofres = dados
+def salvar_quarentena_disco():
+    with _lock:
+        dados = dict(
+            estado_cofres
+        )
+    salvar_json_seguro(
+        ARQUIVO_QUARENTENA,
+        dados
+    )
+def obter_estado_cofre(
+    cofre
+):
+    with _lock:
+        estado = estado_cofres.get(
+            cofre,
+            {}
+        )
+        return dict(estado)
+def cofre_em_quarentena(
+    cofre
+):
+    estado = obter_estado_cofre(
+        cofre
+    )
+    bloqueado_ate = estado.get(
+        "bloqueado_ate"
+    )
+    if not bloqueado_ate:
+        return False
+    try:
+        instante = datetime.fromisoformat(
+            bloqueado_ate
+        )
+        if instante.tzinfo is None:
+            instante = instante.replace(
+                tzinfo=timezone.utc
+            )
+        return agora_utc() < instante
     except Exception:
-        weth_wei = 0
-    return eth_wei, weth_wei
-
-
-def obter_nonce_pendente(w3, endereco):
-    with lock_nonce:
-        return w3.eth.get_transaction_count(endereco, "pending")
-
-
+        return False
+def registrar_falha_sem_lucro_cofre(
+    cofre,
+    motivo
+):
+    agora = agora_utc()
+    with _lock:
+        estado = dict(
+            estado_cofres.get(
+                cofre,
+                {}
+            )
+        )
+        falhas = int(
+            estado.get(
+                "falhas_sem_lucro",
+                0
+            )
+        )
+        falhas += 1
+        estado[
+            "falhas_sem_lucro"
+        ] = falhas
+        estado[
+            "ultima_falha"
+        ] = agora.isoformat()
+        estado[
+            "ultimo_motivo"
+        ] = str(motivo)
+        if (
+            falhas
+            >= MAX_FALHAS_SEM_LUCRO_COFRE
+        ):
+            bloqueado_ate = (
+                agora
+                + timedelta(
+                    minutes=
+                    BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS
+                )
+            )
+            estado[
+                "bloqueado_ate"
+            ] = (
+                bloqueado_ate.isoformat()
+            )
+            log(
+                f"🔒 COFRE EM QUARENTENA: "
+                f"{cofre}"
+            )
+        estado_cofres[
+            cofre
+        ] = estado
+    # Salva FORA do lock.
+    # Isso evita deadlock com Lock comum.
+    salvar_quarentena_disco()
+def limpar_falhas_cofre(
+    cofre
+):
+    alterado = False
+    with _lock:
+        if cofre in estado_cofres:
+            estado = dict(
+                estado_cofres[
+                    cofre
+                ]
+            )
+            if (
+                estado.get(
+                    "falhas_sem_lucro",
+                    0
+                ) != 0
+            ):
+                estado[
+                    "falhas_sem_lucro"
+                ] = 0
+                alterado = True
+            if (
+                "bloqueado_ate"
+                in estado
+            ):
+                del estado[
+                    "bloqueado_ate"
+                ]
+                alterado = True
+            estado_cofres[
+                cofre
+            ] = estado
+    if alterado:
+        salvar_quarentena_disco()
 # ============================================================
-# DETECTOR E PRÉ-CHECAGEM (TRAVA DE CÁLCULO E TETO)
+# COFRES CONFIÁVEIS
 # ============================================================
-
-def obter_call_reward_usd(contrato, executor, preco_eth):
-    try:
-        recompensa_wei = int(contrato.functions.callReward().call({"from": executor}))
-        recompensa_usd = (recompensa_wei / 10**18) * preco_eth
-        return recompensa_usd, recompensa_wei
-    except Exception as e:
-        raise RuntimeError(f"callReward falhou: {e}")
-
-
-def precheck_operacao(w3, contrato, executor, strategy_address):
-    em_quarentena, min_restantes = cofre_esta_em_quarentena(strategy_address)
-    if em_quarentena:
-        return False, f"BLOQUEADO_QUARENTENA_SEM_LUCRO ({min_restantes} min)"
-
-    try:
-        if contrato.functions.paused().call():
-            return False, "PAUSADO"
-
-        preco_eth = obter_preco_eth_usd()
-        recompensa_usd, recompensa_wei = obter_call_reward_usd(contrato, executor, preco_eth)
-        if recompensa_usd <= 0:
-            return False, "SEM_RECOMPENSA"
-
-        recompensa_ajustada_usd = recompensa_usd * DESCONTO_SLIPPAGE_REAL
-
-        try:
-            contrato.functions.harvest().call({"from": executor})
-        except Exception as e:
-            return False, f"HARVEST_NAO_SIMULA: {e}"
-
-        try:
-            gas_estimado = int(contrato.functions.harvest().estimate_gas({"from": executor}) * 1.10)
-        except Exception as e:
-            return False, f"ESTIMATIVA_GAS_FALHOU: {e}"
-
-        base_fee = obter_base_fee(w3)
-        prioridade_wei, gwei_usado = obter_prioridade_gwei(recompensa_ajustada_usd)
-        max_fee = (base_fee * 2) + prioridade_wei
-
-        custo_gas_usd = calcular_custo_gas_usd(gas_estimado, max_fee, preco_eth)
-        gorjeta_usd = calcular_gorjeta_gwei_usd(gas_estimado, prioridade_wei, preco_eth)
-        custo_total_usd = custo_gas_usd
-
-        if MAX_CUSTO_OPERACAO_USD > 0 and custo_total_usd > MAX_CUSTO_OPERACAO_USD:
-            return False, f"GAS_ACIMA_LIMITE (${custo_total_usd:.4f})"
-
-        lucro_estimado = recompensa_ajustada_usd - custo_total_usd
-
-        if lucro_estimado < MARGEM_MINIMA_LUCRO_USD:
-            return False, f"CALCULO_PERDENDO_OU_SEM_MARGEM (${lucro_estimado:.4f} < ${MARGEM_MINIMA_LUCRO_USD:.2f})"
-
-        if lucro_estimado > MAX_LUCRO_ESTIMADO_USD:
-            return False, f"LUCRO_ESTIMADO_SUSPEITO_ALTO (${lucro_estimado:.4f} > ${MAX_LUCRO_ESTIMADO_USD:.2f})"
-
-        saldo_atual_usd = saldo_eth_usd(w3, executor, preco_eth)
-        if saldo_atual_usd < (RESERVA_MINIMA_ETH_USD + custo_total_usd):
-            return False, "RESERVA_ETH_INSUFICIENTE"
-
-        return True, {
-            "recompensa_usd": recompensa_ajustada_usd,
-            "recompensa_bruta_usd": recompensa_usd,
-            "recompensa_wei": recompensa_wei,
-            "gas_estimado": gas_estimado,
-            "custo_gas_usd": custo_gas_usd,
-            "gorjeta_usd": gorjeta_usd,
-            "gorjeta_gwei": gwei_usado,
-            "custo_total_usd": custo_total_usd,
-            "lucro_estimado": lucro_estimado,
-            "max_fee": max_fee,
-            "priority_fee": prioridade_wei,
-            "preco_eth": preco_eth,
+def carregar_cofres_confiaveis():
+    dados = carregar_json_seguro(
+        ARQUIVO_COFRES_CONFIAVEIS,
+        []
+    )
+    if not isinstance(
+        dados,
+        list
+    ):
+        dados = []
+    return set(
+        str(x).lower()
+        for x in dados
+    )
+COFRES_CONFIAVEIS_INICIAIS = (
+    carregar_cofres_confiaveis()
+)
+def salvar_cofres_confiaveis(
+    cofres
+):
+    dados = sorted(
+        list(cofres)
+    )
+    salvar_json_seguro(
+        ARQUIVO_COFRES_CONFIAVEIS,
+        dados
+    )
+def registrar_confirmacao_confiavel(
+    cofre
+):
+    chave = str(
+        cofre
+    ).lower()
+    atual = int(
+        _contagem_confirmacoes_boas.get(
+            chave,
+            0
+        )
+    )
+    atual += 1
+    _contagem_confirmacoes_boas[
+        chave
+    ] = atual
+    if (
+        atual
+        >= CONFIRMACOES_PARA_CONFIAR
+    ):
+        COFRES_CONFIAVEIS_INICIAIS.add(
+            chave
+        )
+        salvar_cofres_confiaveis(
+            COFRES_CONFIAVEIS_INICIAIS
+        )
+        log(
+            f"✅ COFRE CONFIÁVEL: "
+            f"{cofre}"
+        )
+def cofre_confiavel(
+    cofre
+):
+    return (
+        str(cofre).lower()
+        in COFRES_CONFIAVEIS_INICIAIS
+    )
+# ============================================================
+# CONTROLE DE TRANSAÇÃO PENDENTE
+# ============================================================
+def existe_tx_pendente():
+    global tx_pendente
+    with _lock:
+        return tx_pendente is not None
+def registrar_tx_pendente(
+    tx_hash,
+    cofre
+):
+    global tx_pendente
+    with _lock:
+        tx_pendente = {
+            "hash": tx_hash,
+            "cofre": cofre,
+            "inicio": time.time(),
         }
+def limpar_tx_pendente():
+    global tx_pendente
+    with _lock:
+        tx_pendente = None
+def obter_tx_pendente():
+    with _lock:
+        if tx_pendente is None:
+            return None
+        return dict(
+            tx_pendente
+        )
+# ============================================================
+# ABI / CONTRATO
+# ============================================================
+def contrato_harvest(
+    endereco
+):
+    return w3.eth.contract(
+        address=Web3.to_checksum_address(
+            endereco
+        ),
+        abi=ABI_HARVEST
+    )
+def contrato_call_reward(
+    endereco
+):
+    return w3.eth.contract(
+        address=Web3.to_checksum_address(
+            endereco
+        ),
+        abi=ABI_CALL_REWARD
+    )
+def contrato_paused(
+    endereco
+):
+    return w3.eth.contract(
+        address=Web3.to_checksum_address(
+            endereco
+        ),
+        abi=ABI_PAUSED
+    )
+# ============================================================
+# CALLREWARD
+# ============================================================
+def obter_call_reward_wei(
+    cofre
+):
+    try:
+        contrato = (
+            contrato_call_reward(
+                cofre
+            )
+        )
+        valor = (
+            contrato
+            .functions
+            .callReward()
+            .call()
+        )
+        return int(valor)
+    except (
+        ContractLogicError,
+        Exception
+    ) as e:
+        log(
+            f"callReward() indisponível "
+            f"para {cofre}: {e}"
+        )
+        return None
+def obter_call_reward_usd(
+    cofre
+):
+    valor_wei = (
+        obter_call_reward_wei(
+            cofre
+        )
+    )
+    if valor_wei is None:
+        return None
+    valor_eth = (
+        wei_para_eth(
+            valor_wei
+        )
+    )
+    return eth_para_usd(
+        valor_eth
+    )
+# ============================================================
+# PAUSED
+# ============================================================
+def cofre_pausado(
+    cofre
+):
+    try:
+        contrato = (
+            contrato_paused(
+                cofre
+            )
+        )
+        return bool(
+            contrato
+            .functions
+            .paused()
+            .call()
+        )
+    except Exception:
+        # Se o contrato não expõe paused(),
+        # não vamos assumir que está pausado.
+        return False
+# ============================================================
+# VERIFICAÇÃO DE SALDO ANTES DA OPERAÇÃO
+# ============================================================
+def verificar_saldo_para_operar():
+    saldo_wei = (
+        obter_saldo_eth_wei()
+    )
+    if saldo_wei <= 0:
+        return (
+            False,
+            "saldo ETH zerado"
+        )
+    if not saldo_reserva_suficiente(
+        saldo_wei
+    ):
+        saldo_eth = (
+            wei_para_eth(
+                saldo_wei
+            )
+        )
+        saldo_usd = (
+            eth_para_usd(
+                saldo_eth
+            )
+        )
+        return (
+            False,
+            "reserva mínima não preservada "
+            f"(saldo={usd(saldo_usd)})"
+        )
+    return (
+        True,
+        "saldo OK"
+    )
+
+# ============================================================
+# PARTE 3/4
+# GAS, SIMULAÇÃO, REVALIDAÇÃO E EXECUÇÃO REAL
+# ============================================================
+
+
+# ============================================================
+# GAS
+# ============================================================
+
+def obter_base_fee():
+    try:
+        bloco = w3.eth.get_block(
+            "latest"
+        )
+
+        base_fee = bloco.get(
+            "baseFeePerGas"
+        )
+
+        if base_fee is None:
+            return None
+
+        return int(base_fee)
 
     except Exception as e:
-        return False, f"PRECHECK_ERRO: {e}"
+        log(
+            f"Erro ao obter baseFeePerGas: {e}"
+        )
+
+        return None
 
 
-# ============================================================
-# EXECUÇÃO REAL E DRY-RUN
-# ============================================================
-
-def executar_harvest_real(w3, contrato, contrato_weth, executor, strategy_address):
-    em_quarentena, min_restantes = cofre_esta_em_quarentena(strategy_address)
-    if em_quarentena:
-        return {"status": "BLOQUEADA", "motivo": f"QUARENTENA_{min_restantes}MIN"}
-
+def obter_priority_fee():
     try:
-        if contrato.functions.paused().call():
-            return {"status": "BLOQUEADA", "motivo": "PAUSADO"}
+        try:
+            priority = int(
+                w3.eth.max_priority_fee
+            )
+        except Exception:
+            priority = gwei_para_wei(
+                GORJETA_GWEI
+            )
 
-        preco_eth = obter_preco_eth_usd()
-        recompensa_usd, _ = obter_call_reward_usd(contrato, executor, preco_eth)
-        recompensa_ajustada_usd = recompensa_usd * DESCONTO_SLIPPAGE_REAL
+        limite = gwei_para_wei(
+            GORJETA_MAX_GWEI
+        )
 
-        contrato.functions.harvest().call({"from": executor})
-        gas_estimado = int(contrato.functions.harvest().estimate_gas({"from": executor}) * 1.10)
+        if priority > limite:
+            priority = limite
 
-        base_fee = obter_base_fee(w3)
-        prioridade_wei, gwei_usado = obter_prioridade_gwei(recompensa_ajustada_usd)
-        max_fee = (base_fee * 2) + prioridade_wei
+        return priority
 
-        custo_total_usd = calcular_custo_gas_usd(gas_estimado, max_fee, preco_eth)
-        lucro_liq_final = recompensa_ajustada_usd - custo_total_usd
+    except Exception:
+        return gwei_para_wei(
+            GORJETA_GWEI
+        )
 
-        with lock_dados:
-            perda_atual_dia = float(painel_dados["perda_dia_usd"])
 
-        if (perda_atual_dia + custo_total_usd) > MAX_PERDA_DIARIA_USD:
-            acionar_circuit_breaker(f"teto diário de US${MAX_PERDA_DIARIA_USD:.2f} atingido")
-            return {
-                "status": "BLOQUEADA",
-                "motivo": f"TETO_DIARIO (${perda_atual_dia:.4f} + ${custo_total_usd:.4f})",
+def calcular_max_fee_per_gas(
+    base_fee,
+    priority_fee
+):
+    if base_fee is None:
+        return None
+
+    # Margem controlada.
+    #
+    # NÃO usamos mais simplesmente:
+    # base_fee * 2
+    #
+    # porque isso pode aumentar demais o teto.
+    max_fee = (
+        int(base_fee * 1.20)
+        + int(priority_fee)
+    )
+
+    limite_absoluto = (
+        gwei_para_wei(
+            MAX_GAS_PRICE_GWEI
+        )
+    )
+
+    if max_fee > limite_absoluto:
+        return None
+
+    return max_fee
+
+
+def estimar_custo_gas_usd(
+    gas_limit,
+    max_fee_per_gas
+):
+    if (
+        gas_limit is None
+        or max_fee_per_gas is None
+    ):
+        return None
+
+    custo_wei = (
+        int(gas_limit)
+        * int(max_fee_per_gas)
+    )
+
+    custo_eth = (
+        wei_para_eth(
+            custo_wei
+        )
+    )
+
+    return eth_para_usd(
+        custo_eth
+    )
+
+
+# ============================================================
+# ESTIMATIVA DE GAS
+# ============================================================
+
+def estimar_gas_harvest(
+    cofre
+):
+    try:
+        contrato = (
+            contrato_harvest(
+                cofre
+            )
+        )
+
+        gas_estimado = (
+            contrato
+            .functions
+            .harvest()
+            .estimate_gas(
+                {
+                    "from": CONTA
+                }
+            )
+        )
+
+        gas_estimado = int(
+            gas_estimado
+        )
+
+        if gas_estimado <= 0:
+            return (
+                None,
+                "estimativa de gas inválida"
+            )
+
+        if gas_estimado > MAX_GAS_LIMIT:
+            return (
+                None,
+                "gas estimado acima do limite"
+            )
+
+        gas_limit = int(
+            gas_estimado
+            * MARGEM_SEGURANCA_GAS
+        )
+
+        if gas_limit > MAX_GAS_LIMIT:
+            gas_limit = (
+                MAX_GAS_LIMIT
+            )
+
+        return (
+            gas_limit,
+            "OK"
+        )
+
+    except Exception as e:
+        return (
+            None,
+            f"falha estimate_gas: {e}"
+        )
+
+
+# ============================================================
+# SIMULAÇÃO
+# ============================================================
+
+def simular_harvest(
+    cofre
+):
+    try:
+        contrato = (
+            contrato_harvest(
+                cofre
+            )
+        )
+
+        contrato.functions.harvest().call(
+            {
+                "from": CONTA
             }
+        )
+
+        return (
+            True,
+            "simulação OK"
+        )
+
+    except ContractLogicError as e:
+        return (
+            False,
+            f"revert na simulação: {e}"
+        )
+
+    except Exception as e:
+        return (
+            False,
+            f"falha na simulação: {e}"
+        )
+
+
+# ============================================================
+# PRÉ-CHECK COMPLETO
+# ============================================================
+
+def precheck_operacao(
+    cofre
+):
+    """
+    Faz todas as verificações ANTES de qualquer assinatura.
+
+    Retorna um dicionário com tudo necessário para
+    decidir se a operação pode ou não prosseguir.
+    """
+
+    resultado = {
+        "ok": False,
+        "motivo": "",
+        "call_reward_wei": None,
+        "call_reward_usd": None,
+        "gas_limit": None,
+        "base_fee": None,
+        "priority_fee": None,
+        "max_fee_per_gas": None,
+        "custo_gas_usd": None,
+    }
+
+    if verificar_circuit_breaker():
+        resultado[
+            "motivo"
+        ] = "circuit breaker ativo"
+
+        return resultado
+
+    if existe_tx_pendente():
+        resultado[
+            "motivo"
+        ] = "existe transação pendente"
+
+        return resultado
+
+    if not w3 or not CONTA:
+        resultado[
+            "motivo"
+        ] = "Web3 ou carteira indisponível"
+
+        return resultado
+
+    if not saldo_reserva_suficiente():
+        resultado[
+            "motivo"
+        ] = "reserva mínima de ETH não preservada"
+
+        return resultado
+
+    if cofre_em_quarentena(
+        cofre
+    ):
+        resultado[
+            "motivo"
+        ] = "cofre em quarentena"
+
+        return resultado
+
+    if (
+        APENAS_COFRES_CONFIAVEIS
+        and not cofre_confiavel(
+            cofre
+        )
+    ):
+        resultado[
+            "motivo"
+        ] = "cofre não é confiável"
+
+        return resultado
+
+    # --------------------------------------------------------
+    # PREÇO
+    # --------------------------------------------------------
+
+    preco_atual = (
+        obter_preco_eth_usd()
+    )
+
+    if (
+        preco_atual is None
+        or preco_atual <= 0
+    ):
+        resultado[
+            "motivo"
+        ] = "preço ETH inválido"
+
+        return resultado
+
+    # --------------------------------------------------------
+    # PAUSED
+    # --------------------------------------------------------
+
+    if cofre_pausado(
+        cofre
+    ):
+        resultado[
+            "motivo"
+        ] = "cofre pausado"
+
+        return resultado
+
+    # --------------------------------------------------------
+    # CALLREWARD
+    # --------------------------------------------------------
+
+    call_reward_wei = (
+        obter_call_reward_wei(
+            cofre
+        )
+    )
+
+    if call_reward_wei is None:
+        resultado[
+            "motivo"
+        ] = "callReward() indisponível"
+
+        return resultado
+
+    if call_reward_wei <= 0:
+        resultado[
+            "motivo"
+        ] = "callReward() igual a zero"
+
+        return resultado
+
+    call_reward_usd = (
+        eth_para_usd(
+            wei_para_eth(
+                call_reward_wei
+            )
+        )
+    )
+
+    resultado[
+        "call_reward_wei"
+    ] = call_reward_wei
+
+    resultado[
+        "call_reward_usd"
+    ] = call_reward_usd
+
+    # --------------------------------------------------------
+    # FILTRO DE LUCRO ESTIMADO
+    # --------------------------------------------------------
+
+    if (
+        call_reward_usd
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "callReward abaixo da "
+            "margem mínima"
+        )
+
+        return resultado
+
+    if (
+        call_reward_usd
+        > MAX_LUCRO_ESTIMADO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "callReward acima do "
+            "máximo esperado"
+        )
+
+        return resultado
+
+    # --------------------------------------------------------
+    # GAS
+    # --------------------------------------------------------
+
+    gas_limit, motivo_gas = (
+        estimar_gas_harvest(
+            cofre
+        )
+    )
+
+    if gas_limit is None:
+        resultado[
+            "motivo"
+        ] = motivo_gas
+
+        return resultado
+
+    resultado[
+        "gas_limit"
+    ] = gas_limit
+
+    base_fee = (
+        obter_base_fee()
+    )
+
+    if base_fee is None:
+        resultado[
+            "motivo"
+        ] = "base fee indisponível"
+
+        return resultado
+
+    resultado[
+        "base_fee"
+    ] = base_fee
+
+    priority_fee = (
+        obter_priority_fee()
+    )
+
+    resultado[
+        "priority_fee"
+    ] = priority_fee
+
+    max_fee_per_gas = (
+        calcular_max_fee_per_gas(
+            base_fee,
+            priority_fee
+        )
+    )
+
+    if max_fee_per_gas is None:
+        resultado[
+            "motivo"
+        ] = (
+            "gas price acima do "
+            "limite absoluto"
+        )
+
+        return resultado
+
+    resultado[
+        "max_fee_per_gas"
+    ] = max_fee_per_gas
+
+    custo_gas_usd = (
+        estimar_custo_gas_usd(
+            gas_limit,
+            max_fee_per_gas
+        )
+    )
+
+    if (
+        custo_gas_usd is None
+    ):
+        resultado[
+            "motivo"
+        ] = "não foi possível calcular gas"
+
+        return resultado
+
+    resultado[
+        "custo_gas_usd"
+    ] = custo_gas_usd
+
+    # --------------------------------------------------------
+    # TRAVA DE CUSTO
+    # --------------------------------------------------------
+
+    if (
+        custo_gas_usd
+        > MAX_CUSTO_OPERACAO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "custo estimado de gas "
+            f"{usd(custo_gas_usd)} "
+            "acima do limite "
+            f"{usd(MAX_CUSTO_OPERACAO_USD)}"
+        )
+
+        return resultado
+
+    # --------------------------------------------------------
+    # LUCRO ESTIMADO CONSERVADOR
+    # --------------------------------------------------------
+
+    recompensa_conservadora = (
+        call_reward_usd
+        * DESCONTO_SLIPPAGE_REAL
+    )
+
+    lucro_estimado = (
+        recompensa_conservadora
+        - custo_gas_usd
+    )
+
+    if (
+        lucro_estimado
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "lucro líquido estimado "
+            "abaixo da margem mínima"
+        )
+
+        return resultado
+
+    # --------------------------------------------------------
+    # SIMULAÇÃO
+    # --------------------------------------------------------
+
+    simulacao_ok, motivo_simulacao = (
+        simular_harvest(
+            cofre
+        )
+    )
+
+    if not simulacao_ok:
+        resultado[
+            "motivo"
+        ] = motivo_simulacao
+
+        return resultado
+
+    resultado[
+        "ok"
+    ] = True
+
+    resultado[
+        "motivo"
+    ] = (
+        "pré-check OK"
+    )
+
+    return resultado
+
+
+# ============================================================
+# REVALIDAÇÃO IMEDIATAMENTE ANTES DA ASSINATURA
+# ============================================================
+
+def revalidar_antes_de_enviar(
+    cofre,
+    dados_precheck
+):
+    """
+    Não confiamos em um precheck antigo.
+
+    O estado on-chain pode mudar entre:
+    precheck -> assinatura -> envio.
+
+    Por isso repetimos as verificações críticas.
+    """
+
+    if verificar_circuit_breaker():
+        return (
+            False,
+            "circuit breaker ativo"
+        )
+
+    if existe_tx_pendente():
+        return (
+            False,
+            "já existe TX pendente"
+        )
+
+    if not w3 or not CONTA:
+        return (
+            False,
+            "Web3/carteira indisponível"
+        )
+
+    # --------------------------------------------------------
+    # SALDO
+    # --------------------------------------------------------
+
+    saldo_ok, motivo_saldo = (
+        verificar_saldo_para_operar()
+    )
+
+    if not saldo_ok:
+        return (
+            False,
+            motivo_saldo
+        )
+
+    # --------------------------------------------------------
+    # PAUSED
+    # --------------------------------------------------------
+
+    if cofre_pausado(
+        cofre
+    ):
+        return (
+            False,
+            "cofre ficou pausado"
+        )
+
+    # --------------------------------------------------------
+    # NOVO CALLREWARD
+    # --------------------------------------------------------
+
+    novo_call_reward_wei = (
+        obter_call_reward_wei(
+            cofre
+        )
+    )
+
+    if (
+        novo_call_reward_wei is None
+    ):
+        return (
+            False,
+            "callReward indisponível "
+            "na revalidação"
+        )
+
+    novo_call_reward_usd = (
+        eth_para_usd(
+            wei_para_eth(
+                novo_call_reward_wei
+            )
+        )
+    )
+
+    if (
+        novo_call_reward_usd
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        return (
+            False,
+            "callReward caiu abaixo "
+            "da margem mínima"
+        )
+
+    if (
+        novo_call_reward_usd
+        > MAX_LUCRO_ESTIMADO_USD
+    ):
+        return (
+            False,
+            "callReward ficou acima "
+            "do limite de segurança"
+        )
+
+    # --------------------------------------------------------
+    # NOVA ESTIMATIVA DE GAS
+    # --------------------------------------------------------
+
+    gas_limit, motivo_gas = (
+        estimar_gas_harvest(
+            cofre
+        )
+    )
+
+    if gas_limit is None:
+        return (
+            False,
+            motivo_gas
+        )
+
+    base_fee = (
+        obter_base_fee()
+    )
+
+    if base_fee is None:
+        return (
+            False,
+            "base fee indisponível"
+        )
+
+    priority_fee = (
+        obter_priority_fee()
+    )
+
+    max_fee = (
+        calcular_max_fee_per_gas(
+            base_fee,
+            priority_fee
+        )
+    )
+
+    if max_fee is None:
+        return (
+            False,
+            "max fee ultrapassou "
+            "limite absoluto"
+        )
+
+    custo_gas_usd = (
+        estimar_custo_gas_usd(
+            gas_limit,
+            max_fee
+        )
+    )
+
+    if (
+        custo_gas_usd is None
+    ):
+        return (
+            False,
+            "custo gas inválido"
+        )
+
+    if (
+        custo_gas_usd
+        > MAX_CUSTO_OPERACAO_USD
+    ):
+        return (
+            False,
+            "gas ultrapassou limite"
+        )
+
+    recompensa_conservadora = (
+        novo_call_reward_usd
+        * DESCONTO_SLIPPAGE_REAL
+    )
+
+    lucro_estimado = (
+        recompensa_conservadora
+        - custo_gas_usd
+    )
+
+    if (
+        lucro_estimado
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        return (
+            False,
+            "lucro estimado deixou "
+            "de ser suficiente"
+        )
+
+    # --------------------------------------------------------
+    # SIMULAÇÃO FINAL
+    # --------------------------------------------------------
+
+    simulacao_ok, motivo = (
+        simular_harvest(
+            cofre
+        )
+    )
+
+    if not simulacao_ok:
+        return (
+            False,
+            motivo
+        )
+
+    return (
+        True,
+        "revalidação OK"
+    )
+
+
+# ============================================================
+# CONSTRUÇÃO DA TRANSAÇÃO
+# ============================================================
+
+def construir_transacao_harvest(
+    cofre
+):
+    contrato = (
+        contrato_harvest(
+            cofre
+        )
+    )
+
+    gas_limit, motivo = (
+        estimar_gas_harvest(
+            cofre
+        )
+    )
+
+    if gas_limit is None:
+        raise RuntimeError(
+            motivo
+        )
+
+    base_fee = (
+        obter_base_fee()
+    )
+
+    if base_fee is None:
+        raise RuntimeError(
+            "base fee indisponível"
+        )
+
+    priority_fee = (
+        obter_priority_fee()
+    )
+
+    max_fee = (
+        calcular_max_fee_per_gas(
+            base_fee,
+            priority_fee
+        )
+    )
+
+    if max_fee is None:
+        raise RuntimeError(
+            "max fee acima do limite"
+        )
+
+    nonce = (
+        w3.eth.get_transaction_count(
+            CONTA,
+            "pending"
+        )
+    )
+
+    tx = (
+        contrato
+        .functions
+        .harvest()
+        .build_transaction(
+            {
+                "from": CONTA,
+                "chainId": CHAIN_ID,
+                "nonce": nonce,
+                "gas": gas_limit,
+                "maxFeePerGas": max_fee,
+                "maxPriorityFeePerGas": priority_fee,
+            }
+        )
+    )
+
+    return tx
+
+
+# ============================================================
+# CÁLCULO DO GAS REAL
+# ============================================================
+
+def obter_gas_real_usd(
+    receipt
+):
+    try:
+        gas_used = int(
+            receipt["gasUsed"]
+        )
+
+        effective_gas_price = (
+            receipt.get(
+                "effectiveGasPrice"
+            )
+        )
 
         if (
-            (MAX_CUSTO_OPERACAO_USD > 0 and custo_total_usd > MAX_CUSTO_OPERACAO_USD)
-            or lucro_liq_final < MARGEM_MINIMA_LUCRO_USD
-            or lucro_liq_final > MAX_LUCRO_ESTIMADO_USD
+            effective_gas_price
+            is None
         ):
+            effective_gas_price = (
+                receipt.get(
+                    "gasPrice"
+                )
+            )
+
+        if (
+            effective_gas_price
+            is None
+        ):
+            return 0.0
+
+        custo_wei = (
+            gas_used
+            * int(
+                effective_gas_price
+            )
+        )
+
+        custo_eth = (
+            wei_para_eth(
+                custo_wei
+            )
+        )
+
+        return eth_para_usd(
+            custo_eth
+        )
+
+    except Exception as e:
+        log(
+            f"Erro calculando gas real: {e}"
+        )
+
+        return 0.0
+
+
+# ============================================================
+# MEDIÇÃO DE SALDOS
+# ============================================================
+
+def capturar_saldos():
+    return {
+        "eth_wei": obter_saldo_eth_wei(),
+        "weth_wei": obter_saldo_weth_wei(),
+    }
+
+
+def calcular_delta_saldos(
+    antes,
+    depois
+):
+    delta_eth_wei = (
+        int(
+            depois["eth_wei"]
+        )
+        - int(
+            antes["eth_wei"]
+        )
+    )
+
+    delta_weth_wei = (
+        int(
+            depois["weth_wei"]
+        )
+        - int(
+            antes["weth_wei"]
+        )
+    )
+
+    return (
+        delta_eth_wei,
+        delta_weth_wei
+    )
+
+
+# ============================================================
+# LUCRO REAL
+# ============================================================
+
+def calcular_resultado_real(
+    saldo_antes,
+    saldo_depois,
+    gas_real_usd
+):
+    delta_eth_wei, delta_weth_wei = (
+        calcular_delta_saldos(
+            saldo_antes,
+            saldo_depois
+        )
+    )
+
+    delta_eth = (
+        wei_para_eth(
+            delta_eth_wei
+        )
+    )
+
+    delta_weth = (
+        wei_para_eth(
+            delta_weth_wei
+        )
+    )
+
+    # A variação de ETH já inclui o gas pago.
+    #
+    # Portanto:
+    #
+    # delta ETH + delta WETH
+    #
+    # representa a variação líquida desses
+    # ativos na carteira.
+    #
+    lucro_liquido_usd = (
+        eth_para_usd(
+            delta_eth
+        )
+        + eth_para_usd(
+            delta_weth
+        )
+    )
+
+    # Reconstituição aproximada da recompensa
+    # bruta antes do gas.
+    recompensa_bruta_usd = (
+        lucro_liquido_usd
+        + gas_real_usd
+    )
+
+    return {
+        "delta_eth_wei":
+            delta_eth_wei,
+
+        "delta_weth_wei":
+            delta_weth_wei,
+
+        "delta_eth":
+            delta_eth,
+
+        "delta_weth":
+            delta_weth,
+
+        "lucro_liquido_usd":
+            lucro_liquido_usd,
+
+        "recompensa_bruta_usd":
+            recompensa_bruta_usd,
+
+        "gas_real_usd":
+            gas_real_usd,
+    }
+
+
+# ============================================================
+# VERIFICAÇÃO CALLREWARD X RESULTADO REAL
+# ============================================================
+
+def verificar_callreward_real(
+    call_reward_usd,
+    resultado
+):
+    if (
+        call_reward_usd is None
+        or call_reward_usd <= 0
+    ):
+        return {
+            "ok": False,
+            "motivo":
+                "callReward inválido",
+            "percentual": 0.0,
+        }
+
+    recompensa_real = float(
+        resultado[
+            "recompensa_bruta_usd"
+        ]
+    )
+
+    percentual = (
+        recompensa_real
+        / call_reward_usd
+    )
+
+    if (
+        abs(
+            recompensa_real
+            - call_reward_usd
+        )
+        < MIN_DIVERGENCIA_CALLREWARD_USD
+    ):
+        percentual = 1.0
+
+    if (
+        percentual
+        < MIN_CALLREWARD_REALIZACAO
+    ):
+        return {
+            "ok": False,
+            "motivo": (
+                "recompensa real abaixo "
+                "do percentual mínimo "
+                "do callReward"
+            ),
+            "percentual":
+                percentual,
+        }
+
+    return {
+        "ok": True,
+        "motivo": "callReward compatível",
+        "percentual":
+            percentual,
+    }
+
+
+# ============================================================
+# EXECUÇÃO REAL
+# ============================================================
+
+def executar_harvest_real(
+    cofre,
+    precheck
+):
+    global tx_pendente
+
+    if not MODO_ATIVO_ONCHAIN:
+        return {
+            "ok": False,
+            "status": "BLOQUEADO",
+            "motivo":
+                "modo on-chain não está autorizado",
+        }
+
+    # --------------------------------------------------------
+    # TRAVA EXTRA
+    # --------------------------------------------------------
+
+    if verificar_circuit_breaker():
+        return {
+            "ok": False,
+            "status": "BLOQUEADO",
+            "motivo":
+                "circuit breaker ativo",
+        }
+
+    if existe_tx_pendente():
+        return {
+            "ok": False,
+            "status": "BLOQUEADO",
+            "motivo":
+                "há TX pendente",
+        }
+
+    # --------------------------------------------------------
+    # REVALIDAÇÃO FINAL
+    # --------------------------------------------------------
+
+    revalidacao_ok, motivo = (
+        revalidar_antes_de_enviar(
+            cofre,
+            precheck
+        )
+    )
+
+    if not revalidacao_ok:
+        return {
+            "ok": False,
+            "status": "REJEITADO",
+            "motivo": motivo,
+        }
+
+    # --------------------------------------------------------
+    # SALDOS ANTES
+    # --------------------------------------------------------
+
+    saldo_antes = (
+        capturar_saldos()
+    )
+
+    # --------------------------------------------------------
+    # CONSTRUIR TRANSAÇÃO
+    # --------------------------------------------------------
+
+    try:
+        tx = (
+            construir_transacao_harvest(
+                cofre
+            )
+        )
+
+    except Exception as e:
+        return {
+            "ok": False,
+            "status": "ERRO",
+            "motivo":
+                f"falha construindo TX: {e}",
+        }
+
+    # --------------------------------------------------------
+    # ÚLTIMA TRAVA DE GAS
+    # --------------------------------------------------------
+
+    try:
+        max_fee = int(
+            tx["maxFeePerGas"]
+        )
+
+        limite_gas = (
+            gwei_para_wei(
+                MAX_GAS_PRICE_GWEI
+            )
+        )
+
+        if max_fee > limite_gas:
             return {
-                "status": "BLOQUEADA",
-                "motivo": f"TRAVA_CALCULO_NAO_EXECUTA (net=${lucro_liq_final:.4f})",
+                "ok": False,
+                "status": "REJEITADO",
+                "motivo":
+                    "maxFeePerGas acima "
+                    "do limite",
             }
 
-        eth_antes_wei, weth_antes_wei = ler_saldos_eth_weth_wei(w3, executor, contrato_weth)
-        custo_maximo_wei = gas_estimado * max_fee
+    except Exception as e:
+        return {
+            "ok": False,
+            "status": "ERRO",
+            "motivo":
+                f"erro validando gas: {e}",
+        }
 
-        if eth_antes_wei < (custo_maximo_wei + saldo_minimo_eth_wei(preco_eth)):
-            return {"status": "BLOQUEADA", "motivo": "SALDO_ETH_INSUFICIENTE"}
+    # --------------------------------------------------------
+    # ASSINATURA
+    # --------------------------------------------------------
 
-        nonce = obter_nonce_pendente(w3, executor)
-        tx = contrato.functions.harvest().build_transaction(
-            {
-                "from": executor,
-                "nonce": nonce,
-                "chainId": CHAIN_ID,
-                "gas": gas_estimado,
-                "maxFeePerGas": max_fee,
-                "maxPriorityFeePerGas": prioridade_wei,
+    try:
+        conta_assinante = (
+            w3.eth.account.from_key(
+                PRIVATE_KEY
+            )
+        )
+
+        endereco_assinante = (
+            Web3.to_checksum_address(
+                conta_assinante.address
+            )
+        )
+
+        if (
+            endereco_assinante
+            != CONTA
+        ):
+            ativar_circuit_breaker(
+                "private key não corresponde à carteira"
+            )
+
+            return {
+                "ok": False,
+                "status": "BLOQUEADO",
+                "motivo":
+                    "inconsistência de carteira",
             }
+
+        tx_assinada = (
+            w3.eth.account.sign_transaction(
+                tx,
+                PRIVATE_KEY
+            )
         )
 
-        tx_hash = w3.eth.send_raw_transaction(
-            w3.eth.account.sign_transaction(tx, PRIVATE_KEY).raw_transaction
+    except Exception as e:
+        ativar_circuit_breaker(
+            "falha ao assinar transação"
         )
-        tx_hash_hex = tx_hash.hex()
-        print(f"🚀 TX ENVIADA: {tx_hash_hex} ({gwei_usado:.4f} gwei)", flush=True)
-
-        try:
-            receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=TIMEOUT_TX_SEG)
-        except Exception as e:
-            return {"status": "PENDENTE", "tx": tx_hash_hex, "motivo": str(e)}
-
-        if receipt.status != 1:
-            return {"status": "REVERTIDA", "tx": tx_hash_hex}
-
-        eth_depois_wei, weth_depois_wei = ler_saldos_eth_weth_wei(w3, executor, contrato_weth)
-
-        delta_eth_usd = ((eth_depois_wei - eth_antes_wei) / 10**18) * preco_eth
-        delta_weth_usd = ((weth_depois_wei - weth_antes_wei) / 10**18) * preco_eth
-        lucro_real_usd = delta_eth_usd + delta_weth_usd
-
-        gas_used = int(receipt.gasUsed)
-        effective_gas_price = int(getattr(receipt, "effectiveGasPrice", max_fee))
-        gas_real_usd = ((gas_used * effective_gas_price) / 10**18) * preco_eth
 
         return {
-            "status": "CONFIRMADA",
-            "tx": tx_hash_hex,
-            "gas_real_usd": gas_real_usd,
-            "delta_eth_usd": delta_eth_usd,
-            "delta_weth_usd": delta_weth_usd,
-            "lucro_real_usd": lucro_real_usd,
-            "block": receipt.blockNumber,
+            "ok": False,
+            "status": "ERRO",
+            "motivo":
+                f"falha assinatura: {e}",
+        }
+
+    # --------------------------------------------------------
+    # ENVIO
+    # --------------------------------------------------------
+
+    try:
+        tx_hash = (
+            w3.eth.send_raw_transaction(
+                tx_assinada.raw_transaction
+            )
+        )
+
+        tx_hash_hex = (
+            tx_hash.hex()
+        )
+
+        registrar_tx_pendente(
+            tx_hash_hex,
+            cofre
+        )
+
+        log(
+            f"🚀 TX enviada: "
+            f"{tx_hash_hex}"
+        )
+
+    except Exception as e:
+        ativar_circuit_breaker(
+            "falha ao enviar transação"
+        )
+
+        return {
+            "ok": False,
+            "status": "ERRO_ENVIO",
+            "motivo":
+                f"falha envio: {e}",
+        }
+
+    # --------------------------------------------------------
+    # AGUARDAR CONFIRMAÇÃO
+    # --------------------------------------------------------
+
+    try:
+        receipt = (
+            w3.eth.wait_for_transaction_receipt(
+                tx_hash,
+                timeout=TIMEOUT_TX_SEG
+            )
+        )
+
+    except TimeExhausted:
+        ativar_circuit_breaker(
+            "transação não confirmou dentro do timeout"
+        )
+
+        return {
+            "ok": False,
+            "status": "TIMEOUT",
+            "motivo":
+                "TX não confirmou dentro do prazo",
+            "tx_hash":
+                tx_hash_hex,
         }
 
     except Exception as e:
-        return {"status": "ERRO", "motivo": str(e)}
+        ativar_circuit_breaker(
+            "erro aguardando confirmação"
+        )
 
+        return {
+            "ok": False,
+            "status": "ERRO_CONFIRMACAO",
+            "motivo":
+                f"erro confirmação: {e}",
+            "tx_hash":
+                tx_hash_hex,
+        }
 
-def executar_dry_run(contrato, executor):
-    try:
-        contrato.functions.harvest().call({"from": executor})
-        return {"status": "SIMULADA"}
-    except Exception as e:
-        return {"status": "ERRO", "motivo": str(e)}
+    finally:
+        # A TX deixou de estar pendente
+        # após o wait_for_transaction_receipt.
+        limpar_tx_pendente()
 
-
-# ============================================================
-# MOTOR PRINCIPAL
-# ============================================================
-
-def executar_motor():
-    carregar_quarentena_disco()
-    carregar_cofres_confiaveis()
-
-    print("=" * 56, flush=True)
-    print("🚀 BASE M2M ARENA — ETH EM TEMPO REAL", flush=True)
-    print("🔴 MODO REAL ON-CHAIN BLINDADO" if MODO_ATIVO_ONCHAIN else "🟢 DRY-RUN BLINDADO", flush=True)
-    print("=" * 56, flush=True)
+    # --------------------------------------------------------
+    # STATUS DA RECEIPT
+    # --------------------------------------------------------
 
     try:
-        w3 = criar_web3()
-        preco_inicial = obter_preco_eth_usd()
-        print(f"🌐 RPC: {RPC_BASE}", flush=True)
-        print(f"🔗 Conectado à Base: {w3.is_connected()} | Chain ID: {w3.eth.chain_id}", flush=True)
-        print(f"💲 Preço ETH inicial: US${preco_inicial:.2f}", flush=True)
-    except Exception as e:
-        registrar_status(f"ERRO RPC: {e}")
-        print(f"❌ {e}", flush=True)
-        return
+        status_receipt = int(
+            receipt["status"]
+        )
+    except Exception:
+        status_receipt = 0
 
-    contrato_weth = w3.eth.contract(address=WETH_BASE_ADDR, abi=ABI_WETH)
+    if status_receipt != 1:
+        registrar_falha_sem_lucro_cofre(
+            cofre,
+            "transação revertida"
+        )
 
-    if MODO_ATIVO_ONCHAIN:
-        try:
-            conta = w3.eth.account.from_key(PRIVATE_KEY)
-            executor = conta.address
-            saldo = w3.eth.get_balance(executor)
-            print(f"🔐 Carteira: {executor}", flush=True)
-            print(f"💰 Saldo ETH: {saldo / 10**18:.8f}", flush=True)
-        except Exception as e:
-            print(f"❌ Erro carteira: {e}", flush=True)
-            return
-    else:
-        executor = ENDERECO_SIMULADOR
+        ativar_circuit_breaker(
+            "transação revertida"
+        )
 
-    while True:
-        resetar_dia_se_necessario()
-        obter_preco_eth_usd()
+        registrar_operacao(
+            cofre,
+            "REVERT",
+            "TX revertida",
+            0.0,
+            0.0,
+            tx_hash_hex
+        )
 
-        with lock_dados:
-            if painel_dados["circuit_breaker"]:
-                print("🛑 Motor parado pelo circuit breaker.", flush=True)
-                time.sleep(10)
-                continue
+        return {
+            "ok": False,
+            "status": "REVERT",
+            "motivo":
+                "transação revertida",
+            "tx_hash":
+                tx_hash_hex,
+        }
 
-        cofres = carregar_cofres_base()
-        with lock_dados:
-            painel_dados["cofres_monitorados"] = len(cofres)
+    # --------------------------------------------------------
+    # GAS REAL
+    # --------------------------------------------------------
 
-        if not cofres:
-            registrar_status("Nenhum cofre disponível.")
-            time.sleep(10)
-            continue
+    gas_real_usd = (
+        obter_gas_real_usd(
+            receipt
+        )
+    )
 
-        ciclo_inicio = time.time()
-        with lock_dados:
-            painel_dados["ciclo_atual"] += 1
-            ciclo = painel_dados["ciclo_atual"]
-            painel_dados["status"] = f"Varrendo ciclo {ciclo}..."
+    # --------------------------------------------------------
+    # PEQUENA ESPERA PARA ATUALIZAÇÃO
+    # --------------------------------------------------------
 
-        print(f"🔄 CICLO {ciclo} | {len(cofres)} cofres", flush=True)
+    time.sleep(
+        1.0
+    )
 
-        for cofre in cofres[:LIMITE_COFRES_POR_CICLO]:
-            resetar_dia_se_necessario()
-            with lock_dados:
-                if painel_dados["circuit_breaker"]:
-                    break
+    # --------------------------------------------------------
+    # SALDO DEPOIS
+    # --------------------------------------------------------
 
-            nome = cofre.get("name") or cofre.get("id") or "SEM_NOME"
-            strategy_raw = cofre.get("strategy")
-            if not strategy_raw:
-                continue
+    saldo_depois = (
+        capturar_saldos()
+    )
 
-            try:
-                strategy_address = Web3.to_checksum_address(strategy_raw)
-            except Exception:
-                print(f"⚠️ Endereço inválido {nome}", flush=True)
-                continue
+    resultado = (
+        calcular_resultado_real(
+            saldo_antes,
+            saldo_depois,
+            gas_real_usd
+        )
+    )
 
-            if APENAS_COFRES_CONFIAVEIS and not cofre_e_confiavel(strategy_address):
-                print(f"🔒 {nome}: fora da lista de cofres confiáveis", flush=True)
-                if INTERVALO_VARREDURA_SEG > 0:
-                    time.sleep(INTERVALO_VARREDURA_SEG)
-                continue
+    # --------------------------------------------------------
+    # COMPARAÇÃO COM CALLREWARD
+    # --------------------------------------------------------
 
-            try:
-                contrato = w3.eth.contract(address=strategy_address, abi=ABI_ESTRATEGIA)
-                ok, dados = precheck_operacao(w3, contrato, executor, strategy_address)
+    call_reward_usd = (
+        precheck.get(
+            "call_reward_usd"
+        )
+    )
 
-                if not ok:
-                    print(f"⏭️ {nome}: {dados}", flush=True)
-                    if INTERVALO_VARREDURA_SEG > 0:
-                        time.sleep(INTERVALO_VARREDURA_SEG)
-                    continue
+    verificacao = (
+        verificar_callreward_real(
+            call_reward_usd,
+            resultado
+        )
+    )
 
-                recompensa_usd = dados["recompensa_usd"]
-                lucro_estimado = dados["lucro_estimado"]
-                custo_estimado = dados["custo_total_usd"]
-                gwei_usado = dados["gorjeta_gwei"]
+    percentual = (
+        verificacao[
+            "percentual"
+        ]
+    )
 
-                print(
-                    f"🎯 CANDIDATO {nome} | Reward aj. ${recompensa_usd:.4f} | "
-                    f"Custo tot. ${custo_estimado:.4f} ({gwei_usado:.4f} gwei) | "
-                    f"Net est. ${lucro_estimado:.4f}",
-                    flush=True,
-                )
+    lucro_liquido = float(
+        resultado[
+            "lucro_liquido_usd"
+        ]
+    )
 
-                with lock_dados:
-                    perda_dia = painel_dados["perda_dia_usd"]
+    # --------------------------------------------------------
+    # REGISTRO DE GAS
+    # --------------------------------------------------------
 
-                if (perda_dia + custo_estimado) > MAX_PERDA_DIARIA_USD:
-                    acionar_circuit_breaker("limite de perda diária atingido")
-                    break
+    global gas_total_usd
 
-                if not MODO_ATIVO_ONCHAIN:
-                    resultado = executar_dry_run(contrato, executor)
-                    if resultado["status"] == "SIMULADA":
-                        with lock_dados:
-                            painel_dados["total_tentativas"] += 1
-                            painel_dados["operacoes_dia"] += 1
-                        registrar_log_operacao(
-                            nome,
-                            "SIMULADA",
-                            lucro_estimado,
-                            f"Reward ${recompensa_usd:.4f} | Custo ${custo_estimado:.4f} ({gwei_usado:.4f} gwei)",
-                        )
-                    else:
-                        print(f"⚠️ Dry-run falhou {nome}: {resultado.get('motivo')}", flush=True)
+    with _lock:
+        gas_total_usd += (
+            gas_real_usd
+        )
 
-                    time.sleep(INTERVALO_ENTRE_OPS_SEG)
-                    continue
+    # --------------------------------------------------------
+    # SE A RECOMPENSA REAL FOI RUIM
+    # --------------------------------------------------------
 
-                resultado = executar_harvest_real(
-                    w3, contrato, contrato_weth, executor, strategy_address
-                )
-                status = resultado["status"]
+    if not verificacao["ok"]:
 
-                if status == "BLOQUEADA":
-                    print(f"🛡️ {nome} bloqueada: {resultado.get('motivo')}", flush=True)
-                    continue
+        registrar_falha_sem_lucro_cofre(
+            cofre,
+            verificacao["motivo"]
+        )
 
-                if status == "PENDENTE":
-                    print(f"🟡 TX PENDENTE {nome} | {resultado['tx']}", flush=True)
-                    registrar_log_operacao(nome, "PENDENTE", 0.0, resultado["tx"])
-                    continue
+        registrar_operacao(
+            cofre,
+            "RECOMPENSA_DIVERGENTE",
+            (
+                f"callReward={usd(call_reward_usd)} | "
+                f"real={usd(resultado['recompensa_bruta_usd'])} | "
+                f"realização={percentual * 100:.2f}% | "
+                f"gas={usd(gas_real_usd)}"
+            ),
+            lucro_liquido,
+            gas_real_usd,
+            tx_hash_hex
+        )
 
-                if status == "REVERTIDA":
-                    with lock_dados:
-                        painel_dados["derrotas"] += 1
-                        painel_dados["reverts_consecutivos"] += 1
-                        painel_dados["operacoes_dia"] += 1
-                        reverts_seq = painel_dados["reverts_consecutivos"]
+        return {
+            "ok": False,
+            "status":
+                "RECOMPENSA_DIVERGENTE",
+            "motivo":
+                verificacao["motivo"],
+            "tx_hash":
+                tx_hash_hex,
+            "resultado":
+                resultado,
+            "percentual":
+                percentual,
+        }
 
-                    print(f"🔴 [REVERTIDA] {nome} | TX {resultado.get('tx')}", flush=True)
-                    registrar_log_operacao(nome, "REVERTIDA", 0.0, resultado.get("tx", ""))
-                    if reverts_seq >= 4:
-                        acionar_circuit_breaker("4 reverts consecutivos")
-                        break
-                    continue
+    # --------------------------------------------------------
+    # LUCRO NEGATIVO
+    # --------------------------------------------------------
 
-                if status != "CONFIRMADA":
-                    print(f"⚠️ Falha {nome}: {resultado.get('motivo')}", flush=True)
-                    continue
+    if lucro_liquido <= 0:
 
-                gas_real_usd = resultado["gas_real_usd"]
-                delta_weth_usd = resultado["delta_weth_usd"]
-                lucro_real_usd = resultado["lucro_real_usd"]
-                tx = resultado["tx"]
+        registrar_falha_sem_lucro_cofre(
+            cofre,
+            "harvest confirmado sem lucro líquido"
+        )
 
-                with lock_dados:
-                    painel_dados["total_tentativas"] += 1
-                    painel_dados["operacoes_dia"] += 1
-                    painel_dados["gas_total_usd"] += gas_real_usd
-                    painel_dados["reverts_consecutivos"] = 0
+        registrar_perda_diaria(
+            abs(
+                lucro_liquido
+            )
+        )
 
-                if lucro_real_usd > 0:
-                    limpar_falhas_cofre(strategy_address)
-                    registrar_confirmacao_confiavel(strategy_address, nome)
-                    with lock_dados:
-                        painel_dados["vitorias"] += 1
-                        painel_dados["lucro_acumulado_usd"] += lucro_real_usd
-                        painel_dados["lucro_acumulado_brl"] = usd_brl(painel_dados["lucro_acumulado_usd"])
-                        painel_dados["fundo_30_usd"] = painel_dados["lucro_acumulado_usd"] * PERCENTUAL_FUNDO_INFRA
-                        painel_dados["fundo_30_brl"] = usd_brl(painel_dados["fundo_30_usd"])
-                        painel_dados["livre_70_usd"] = painel_dados["lucro_acumulado_usd"] * PERCENTUAL_LUCRO_LIVRE
-                        painel_dados["livre_70_brl"] = usd_brl(painel_dados["livre_70_usd"])
+        registrar_operacao(
+            cofre,
+            "SEM_LUCRO",
+            (
+                f"callReward={usd(call_reward_usd)} | "
+                f"recompensa_real={usd(resultado['recompensa_bruta_usd'])} | "
+                f"gas={usd(gas_real_usd)}"
+            ),
+            lucro_liquido,
+            gas_real_usd,
+            tx_hash_hex
+        )
 
-                    print(
-                        f"✅ [VITÓRIA REAL] {nome} | WETH +${delta_weth_usd:.4f} | "
-                        f"Gas ${gas_real_usd:.4f} | Net REAL +${lucro_real_usd:.4f}",
-                        flush=True,
-                    )
-                    registrar_log_operacao(
-                        nome,
-                        "VITÓRIA REAL",
-                        lucro_real_usd,
-                        f"TX {tx} | WETH +${delta_weth_usd:.4f} | Gas ${gas_real_usd:.4f}",
-                    )
-                else:
-                    bloqueou, qtd_falhas = registrar_falha_sem_lucro_cofre(strategy_address, nome)
-                    perda_real_usd = abs(lucro_real_usd)
-                    with lock_dados:
-                        painel_dados["sem_lucro"] += 1
-                        painel_dados["perda_dia_usd"] += perda_real_usd
-                        perda_atual = painel_dados["perda_dia_usd"]
+        return {
+            "ok": False,
+            "status": "SEM_LUCRO",
+            "motivo":
+                "TX confirmou, mas não houve lucro líquido",
+            "tx_hash":
+                tx_hash_hex,
+            "resultado":
+                resultado,
+        }
 
-                    msg_extra = (
-                        f" | QUARENTENA {BLOQUEAR_COFRE_SEM_LUCRO_MINUTOS}m ({qtd_falhas}x)"
-                        if bloqueou
-                        else f" | Falha {qtd_falhas}/{MAX_FALHAS_SEM_LUCRO_COFRE}"
-                    )
-                    print(
-                        f"🛑 [SEM LUCRO COMPROVADO] {nome} | WETH +${delta_weth_usd:.4f} | "
-                        f"Gas ${gas_real_usd:.4f} | Net REAL ${lucro_real_usd:.4f}{msg_extra}",
-                        flush=True,
-                    )
-                    registrar_log_operacao(
-                        nome,
-                        "SEM LUCRO COMPROVADO",
-                        lucro_real_usd,
-                        f"TX {tx} | Gas ${gas_real_usd:.4f}{msg_extra}",
-                    )
-                    if perda_atual >= MAX_PERDA_DIARIA_USD:
-                        acionar_circuit_breaker("perda diária atingida após TX")
-                        break
+    # --------------------------------------------------------
+    # SUCESSO REAL
+    # --------------------------------------------------------
 
-                time.sleep(INTERVALO_ENTRE_OPS_SEG)
+    limpar_falhas_cofre(
+        cofre
+    )
 
-            except Exception as e:
-                print(f"⚠️ Cofre ignorado {nome}: {repr(e)}", flush=True)
+    registrar_confirmacao_confiavel(
+        cofre
+    )
 
-            if INTERVALO_VARREDURA_SEG > 0:
-                time.sleep(INTERVALO_VARREDURA_SEG)
+    registrar_operacao(
+        cofre,
+        "LUCRO_REAL",
+        (
+            f"callReward={usd(call_reward_usd)} | "
+            f"recompensa_real={usd(resultado['recompensa_bruta_usd'])} | "
+            f"realização={percentual * 100:.2f}% | "
+            f"gas={usd(gas_real_usd)} | "
+            f"ETH Δ={resultado['delta_eth']:.8f} | "
+            f"WETH Δ={resultado['delta_weth']:.8f}"
+        ),
+        lucro_liquido,
+        gas_real_usd,
+        tx_hash_hex
+    )
 
-        tempo_ciclo = time.time() - ciclo_inicio
-        try:
-            bloco_atual = int(w3.eth.block_number)
-        except Exception:
-            bloco_atual = painel_dados["bloco_atual"]
-
-        with lock_dados:
-            painel_dados["tempo_ultimo_ciclo"] = round(tempo_ciclo, 2)
-            painel_dados["bloco_atual"] = bloco_atual
-            painel_dados["ultima_atualizacao"] = hora_brasilia_str()
-
-        print(f"🏁 CICLO {ciclo} concluído em {tempo_ciclo:.2f}s", flush=True)
-        time.sleep(PAUSA_ENTRE_CICLOS_SEG)
-
-
-# ============================================================
-# PAINEL WEB E SERVIDOR HTTP
-# ============================================================
-
-HTML_PAINEL = """<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Base M2M Arena</title>
-<style>
-body { margin:0; background:#080b12; color:#fff; font-family:Arial,sans-serif; }
-.container { max-width:1200px; margin:auto; padding:24px; }
-h1 { margin-bottom:4px; }
-.sub { color:#8f98a8; margin-bottom:20px; }
-.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; }
-.card { background:#111722; border:1px solid #242c3b; border-radius:14px; padding:16px; }
-.label { color:#8f98a8; font-size:12px; }
-.value { font-size:24px; font-weight:bold; margin-top:8px; }
-.status { margin:18px 0; padding:14px; border-radius:12px; background:#111722; border:1px solid #242c3b; }
-table { width:100%; border-collapse:collapse; margin-top:18px; }
-th,td { padding:10px; border-bottom:1px solid #242c3b; text-align:left; font-size:12px; }
-th { color:#8f98a8; }
-.good { color:#4ade80; }
-.bad { color:#fb7185; }
-.warn { color:#fbbf24; }
-</style>
-</head>
-<body>
-<div class="container">
-  <h1>🚀 BASE M2M ARENA</h1>
-  <div class="sub">Painel de execução, ETH em tempo real e proteção financeira</div>
-  <div class="status" id="status">Carregando...</div>
-  <div class="grid">
-    <div class="card"><div class="label">ETH (USD)</div><div class="value" id="eth_usd">$0.00</div></div>
-    <div class="card"><div class="label">Vitórias reais</div><div class="value good" id="vitorias">0</div></div>
-    <div class="card"><div class="label">Sem lucro comprovado</div><div class="value warn" id="sem_lucro">0</div></div>
-    <div class="card"><div class="label">Lucro líquido (USD)</div><div class="value good" id="lucro_usd">$0.0000</div></div>
-    <div class="card"><div class="label">Gas total</div><div class="value" id="gas">$0.0000</div></div>
-    <div class="card"><div class="label">Perda do dia</div><div class="value bad" id="perda">$0.0000</div></div>
-    <div class="card"><div class="label">Circuit Breaker</div><div class="value" id="breaker">OFF</div></div>
-    <div class="card"><div class="label">Cofres monitorados</div><div class="value" id="cofres">0</div></div>
-  </div>
-  <h3>Operações</h3>
-  <table>
-    <thead>
-      <tr>
-        <th>Hora</th>
-        <th>Cofre</th>
-        <th>Resultado</th>
-        <th>Lucro (USD)</th>
-        <th>Detalhes</th>
-      </tr>
-    </thead>
-    <tbody id="tabela"></tbody>
-  </table>
-</div>
-<script>
-async function atualizar() {
-  try {
-    const r = await fetch("/api/status");
-    const d = await r.json();
-    document.getElementById("status").innerText = d.status + " | Bloco: " + d.bloco_atual + " | Atualizado: " + d.ultima_atualizacao;
-    document.getElementById("eth_usd").innerText = "$" + Number(d.preco_eth_usd || 0).toFixed(2);
-    document.getElementById("vitorias").innerText = d.vitorias;
-    document.getElementById("sem_lucro").innerText = d.sem_lucro;
-    document.getElementById("lucro_usd").innerText = "$" + Number(d.lucro_acumulado_usd || 0).toFixed(4);
-    document.getElementById("gas").innerText = "$" + Number(d.gas_total_usd || 0).toFixed(4);
-    document.getElementById("perda").innerText = "$" + Number(d.perda_dia_usd || 0).toFixed(4);
-    document.getElementById("cofres").innerText = d.cofres_monitorados;
-
-    const breaker = document.getElementById("breaker");
-    breaker.innerText = d.circuit_breaker ? "ATIVO" : "OFF";
-    breaker.className = "value " + (d.circuit_breaker ? "bad" : "good");
-
-    const tabela = document.getElementById("tabela");
-    tabela.innerHTML = "";
-    for (const op of (d.operacoes || [])) {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `
-        <td>${op.hora}</td>
-        <td>${op.cofre}</td>
-        <td>${op.resultado}</td>
-        <td>$${Number(op.lucro_usd || 0).toFixed(4)}</td>
-        <td>${op.detalhes}</td>
-      `;
-      tabela.appendChild(tr);
+    return {
+        "ok": True,
+        "status": "LUCRO_REAL",
+        "motivo":
+            "harvest confirmado e lucro real positivo",
+        "tx_hash":
+            tx_hash_hex,
+        "resultado":
+            resultado,
+        "percentual":
+            percentual,
     }
-  } catch (e) {
-    document.getElementById("status").innerText = "⚠️ Reconectando ao motor...";
-  }
-}
-setInterval(atualizar, 2000);
-atualizar();
-</script>
-</body>
-</html>
-"""
+
+# ============================================================
+# PARTE 3/4
+# GAS, SIMULAÇÃO, REVALIDAÇÃO E EXECUÇÃO REAL
+# ============================================================
 
 
-class ArenaHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        return
+# ============================================================
+# GAS
+# ============================================================
 
-    def do_GET(self):
-        if self.path == "/health":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"OK")
-            return
+def obter_base_fee():
+    try:
+        bloco = w3.eth.get_block(
+            "latest"
+        )
 
-        if self.path == "/api/status":
-            with lock_dados:
-                dados = dict(painel_dados)
-            corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(corpo)
-            return
+        base_fee = bloco.get(
+            "baseFeePerGas"
+        )
 
-        corpo = HTML_PAINEL.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(corpo)
+        if base_fee is None:
+            return None
+
+        return int(base_fee)
+
+    except Exception as e:
+        log(
+            f"Erro ao obter baseFeePerGas: {e}"
+        )
+
+        return None
 
 
-def iniciar_servidor_web():
-    server = ThreadingHTTPServer(("0.0.0.0", PORTA), ArenaHandler)
-    print("==============================================", flush=True)
-    print("🌐 PAINEL WEB ATIVO", flush=True)
-    print(f"🌐 Porta: {PORTA} | HEALTH: /health", flush=True)
-    print("==============================================", flush=True)
-    server.serve_forever()
+def obter_priority_fee():
+    try:
+        try:
+            priority = int(
+                w3.eth.max_priority_fee
+            )
+        except Exception:
+            priority = gwei_para_wei(
+                GORJETA_GWEI
+            )
+
+        limite = gwei_para_wei(
+            GORJETA_MAX_GWEI
+        )
+
+        if priority > limite:
+            priority = limite
+
+        return priority
+
+    except Exception:
+        return gwei_para_wei(
+            GORJETA_GWEI
+        )
 
 
-if __name__ == "__main__":
-    threading.Thread(target=iniciar_servidor_web, daemon=True).start()
-    executar_motor()
+def calcular_max_fee_per_gas(
+    base_fee,
+    priority_fee
+):
+    if base_fee is None:
+        return None
+
+    # Margem controlada.
+    #
+    # NÃO usamos mais simplesmente:
+    # base_fee * 2
+    #
+    # porque isso pode aumentar demais o teto.
+    max_fee = (
+        int(base_fee * 1.20)
+        + int(priority_fee)
+    )
+
+    limite_absoluto = (
+        gwei_para_wei(
+            MAX_GAS_PRICE_GWEI
+        )
+    )
+
+    if max_fee > limite_absoluto:
+        return None
+
+    return max_fee
+
+
+def estimar_custo_gas_usd(
+    gas_limit,
+    max_fee_per_gas
+):
+    if (
+        gas_limit is None
+        or max_fee_per_gas is None
+    ):
+        return None
+
+    custo_wei = (
+        int(gas_limit)
+        * int(max_fee_per_gas)
+    )
+
+    custo_eth = (
+        wei_para_eth(
+            custo_wei
+        )
+    )
+
+    return eth_para_usd(
+        custo_eth
+    )
+
+
+# ============================================================
+# ESTIMATIVA DE GAS
+# ============================================================
+
+def estimar_gas_harvest(
+    cofre
+):
+    try:
+        contrato = (
+            contrato_harvest(
+                cofre
+            )
+        )
+
+        gas_estimado = (
+            contrato
+            .functions
+            .harvest()
+            .estimate_gas(
+                {
+                    "from": CONTA
+                }
+            )
+        )
+
+        gas_estimado = int(
+            gas_estimado
+        )
+
+        if gas_estimado <= 0:
+            return (
+                None,
+                "estimativa de gas inválida"
+            )
+
+        if gas_estimado > MAX_GAS_LIMIT:
+            return (
+                None,
+                "gas estimado acima do limite"
+            )
+
+        gas_limit = int(
+            gas_estimado
+            * MARGEM_SEGURANCA_GAS
+        )
+
+        if gas_limit > MAX_GAS_LIMIT:
+            gas_limit = (
+                MAX_GAS_LIMIT
+            )
+
+        return (
+            gas_limit,
+            "OK"
+        )
+
+    except Exception as e:
+        return (
+            None,
+            f"falha estimate_gas: {e}"
+        )
+
+
+# ============================================================
+# SIMULAÇÃO
+# ============================================================
+
+def simular_harvest(
+    cofre
+):
+    try:
+        contrato = (
+            contrato_harvest(
+                cofre
+            )
+        )
+
+        contrato.functions.harvest().call(
+            {
+                "from": CONTA
+            }
+        )
+
+        return (
+            True,
+            "simulação OK"
+        )
+
+    except ContractLogicError as e:
+        return (
+            False,
+            f"revert na simulação: {e}"
+        )
+
+    except Exception as e:
+        return (
+            False,
+            f"falha na simulação: {e}"
+        )
+
+
+# ============================================================
+# PRÉ-CHECK COMPLETO
+# ============================================================
+
+def precheck_operacao(
+    cofre
+):
+    """
+    Faz todas as verificações ANTES de qualquer assinatura.
+
+    Retorna um dicionário com tudo necessário para
+    decidir se a operação pode ou não prosseguir.
+    """
+
+    resultado = {
+        "ok": False,
+        "motivo": "",
+        "call_reward_wei": None,
+        "call_reward_usd": None,
+        "gas_limit": None,
+        "base_fee": None,
+        "priority_fee": None,
+        "max_fee_per_gas": None,
+        "custo_gas_usd": None,
+    }
+
+    if verificar_circuit_breaker():
+        resultado[
+            "motivo"
+        ] = "circuit breaker ativo"
+
+        return resultado
+
+    if existe_tx_pendente():
+        resultado[
+            "motivo"
+        ] = "existe transação pendente"
+
+        return resultado
+
+    if not w3 or not CONTA:
+        resultado[
+            "motivo"
+        ] = "Web3 ou carteira indisponível"
+
+        return resultado
+
+    if not saldo_reserva_suficiente():
+        resultado[
+            "motivo"
+        ] = "reserva mínima de ETH não preservada"
+
+        return resultado
+
+    if cofre_em_quarentena(
+        cofre
+    ):
+        resultado[
+            "motivo"
+        ] = "cofre em quarentena"
+
+        return resultado
+
+    if (
+        APENAS_COFRES_CONFIAVEIS
+        and not cofre_confiavel(
+            cofre
+        )
+    ):
+        resultado[
+            "motivo"
+        ] = "cofre não é confiável"
+
+        return resultado
+
+    # --------------------------------------------------------
+    # PREÇO
+    # --------------------------------------------------------
+
+    preco_atual = (
+        obter_preco_eth_usd()
+    )
+
+    if (
+        preco_atual is None
+        or preco_atual <= 0
+    ):
+        resultado[
+            "motivo"
+        ] = "preço ETH inválido"
+
+        return resultado
+
+    # --------------------------------------------------------
+    # PAUSED
+    # --------------------------------------------------------
+
+    if cofre_pausado(
+        cofre
+    ):
+        resultado[
+            "motivo"
+        ] = "cofre pausado"
+
+        return resultado
+
+    # --------------------------------------------------------
+    # CALLREWARD
+    # --------------------------------------------------------
+
+    call_reward_wei = (
+        obter_call_reward_wei(
+            cofre
+        )
+    )
+
+    if call_reward_wei is None:
+        resultado[
+            "motivo"
+        ] = "callReward() indisponível"
+
+        return resultado
+
+    if call_reward_wei <= 0:
+        resultado[
+            "motivo"
+        ] = "callReward() igual a zero"
+
+        return resultado
+
+    call_reward_usd = (
+        eth_para_usd(
+            wei_para_eth(
+                call_reward_wei
+            )
+        )
+    )
+
+    resultado[
+        "call_reward_wei"
+    ] = call_reward_wei
+
+    resultado[
+        "call_reward_usd"
+    ] = call_reward_usd
+
+    # --------------------------------------------------------
+    # FILTRO DE LUCRO ESTIMADO
+    # --------------------------------------------------------
+
+    if (
+        call_reward_usd
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "callReward abaixo da "
+            "margem mínima"
+        )
+
+        return resultado
+
+    if (
+        call_reward_usd
+        > MAX_LUCRO_ESTIMADO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "callReward acima do "
+            "máximo esperado"
+        )
+
+        return resultado
+
+    # --------------------------------------------------------
+    # GAS
+    # --------------------------------------------------------
+
+    gas_limit, motivo_gas = (
+        estimar_gas_harvest(
+            cofre
+        )
+    )
+
+    if gas_limit is None:
+        resultado[
+            "motivo"
+        ] = motivo_gas
+
+        return resultado
+
+    resultado[
+        "gas_limit"
+    ] = gas_limit
+
+    base_fee = (
+        obter_base_fee()
+    )
+
+    if base_fee is None:
+        resultado[
+            "motivo"
+        ] = "base fee indisponível"
+
+        return resultado
+
+    resultado[
+        "base_fee"
+    ] = base_fee
+
+    priority_fee = (
+        obter_priority_fee()
+    )
+
+    resultado[
+        "priority_fee"
+    ] = priority_fee
+
+    max_fee_per_gas = (
+        calcular_max_fee_per_gas(
+            base_fee,
+            priority_fee
+        )
+    )
+
+    if max_fee_per_gas is None:
+        resultado[
+            "motivo"
+        ] = (
+            "gas price acima do "
+            "limite absoluto"
+        )
+
+        return resultado
+
+    resultado[
+        "max_fee_per_gas"
+    ] = max_fee_per_gas
+
+    custo_gas_usd = (
+        estimar_custo_gas_usd(
+            gas_limit,
+            max_fee_per_gas
+        )
+    )
+
+    if (
+        custo_gas_usd is None
+    ):
+        resultado[
+            "motivo"
+        ] = "não foi possível calcular gas"
+
+        return resultado
+
+    resultado[
+        "custo_gas_usd"
+    ] = custo_gas_usd
+
+    # --------------------------------------------------------
+    # TRAVA DE CUSTO
+    # --------------------------------------------------------
+
+    if (
+        custo_gas_usd
+        > MAX_CUSTO_OPERACAO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "custo estimado de gas "
+            f"{usd(custo_gas_usd)} "
+            "acima do limite "
+            f"{usd(MAX_CUSTO_OPERACAO_USD)}"
+        )
+
+        return resultado
+
+    # --------------------------------------------------------
+    # LUCRO ESTIMADO CONSERVADOR
+    # --------------------------------------------------------
+
+    recompensa_conservadora = (
+        call_reward_usd
+        * DESCONTO_SLIPPAGE_REAL
+    )
+
+    lucro_estimado = (
+        recompensa_conservadora
+        - custo_gas_usd
+    )
+
+    if (
+        lucro_estimado
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        resultado[
+            "motivo"
+        ] = (
+            "lucro líquido estimado "
+            "abaixo da margem mínima"
+        )
+
+        return resultado
+
+    # --------------------------------------------------------
+    # SIMULAÇÃO
+    # --------------------------------------------------------
+
+    simulacao_ok, motivo_simulacao = (
+        simular_harvest(
+            cofre
+        )
+    )
+
+    if not simulacao_ok:
+        resultado[
+            "motivo"
+        ] = motivo_simulacao
+
+        return resultado
+
+    resultado[
+        "ok"
+    ] = True
+
+    resultado[
+        "motivo"
+    ] = (
+        "pré-check OK"
+    )
+
+    return resultado
+
+
+# ============================================================
+# REVALIDAÇÃO IMEDIATAMENTE ANTES DA ASSINATURA
+# ============================================================
+
+def revalidar_antes_de_enviar(
+    cofre,
+    dados_precheck
+):
+    """
+    Não confiamos em um precheck antigo.
+
+    O estado on-chain pode mudar entre:
+    precheck -> assinatura -> envio.
+
+    Por isso repetimos as verificações críticas.
+    """
+
+    if verificar_circuit_breaker():
+        return (
+            False,
+            "circuit breaker ativo"
+        )
+
+    if existe_tx_pendente():
+        return (
+            False,
+            "já existe TX pendente"
+        )
+
+    if not w3 or not CONTA:
+        return (
+            False,
+            "Web3/carteira indisponível"
+        )
+
+    # --------------------------------------------------------
+    # SALDO
+    # --------------------------------------------------------
+
+    saldo_ok, motivo_saldo = (
+        verificar_saldo_para_operar()
+    )
+
+    if not saldo_ok:
+        return (
+            False,
+            motivo_saldo
+        )
+
+    # --------------------------------------------------------
+    # PAUSED
+    # --------------------------------------------------------
+
+    if cofre_pausado(
+        cofre
+    ):
+        return (
+            False,
+            "cofre ficou pausado"
+        )
+
+    # --------------------------------------------------------
+    # NOVO CALLREWARD
+    # --------------------------------------------------------
+
+    novo_call_reward_wei = (
+        obter_call_reward_wei(
+            cofre
+        )
+    )
+
+    if (
+        novo_call_reward_wei is None
+    ):
+        return (
+            False,
+            "callReward indisponível "
+            "na revalidação"
+        )
+
+    novo_call_reward_usd = (
+        eth_para_usd(
+            wei_para_eth(
+                novo_call_reward_wei
+            )
+        )
+    )
+
+    if (
+        novo_call_reward_usd
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        return (
+            False,
+            "callReward caiu abaixo "
+            "da margem mínima"
+        )
+
+    if (
+        novo_call_reward_usd
+        > MAX_LUCRO_ESTIMADO_USD
+    ):
+        return (
+            False,
+            "callReward ficou acima "
+            "do limite de segurança"
+        )
+
+    # --------------------------------------------------------
+    # NOVA ESTIMATIVA DE GAS
+    # --------------------------------------------------------
+
+    gas_limit, motivo_gas = (
+        estimar_gas_harvest(
+            cofre
+        )
+    )
+
+    if gas_limit is None:
+        return (
+            False,
+            motivo_gas
+        )
+
+    base_fee = (
+        obter_base_fee()
+    )
+
+    if base_fee is None:
+        return (
+            False,
+            "base fee indisponível"
+        )
+
+    priority_fee = (
+        obter_priority_fee()
+    )
+
+    max_fee = (
+        calcular_max_fee_per_gas(
+            base_fee,
+            priority_fee
+        )
+    )
+
+    if max_fee is None:
+        return (
+            False,
+            "max fee ultrapassou "
+            "limite absoluto"
+        )
+
+    custo_gas_usd = (
+        estimar_custo_gas_usd(
+            gas_limit,
+            max_fee
+        )
+    )
+
+    if (
+        custo_gas_usd is None
+    ):
+        return (
+            False,
+            "custo gas inválido"
+        )
+
+    if (
+        custo_gas_usd
+        > MAX_CUSTO_OPERACAO_USD
+    ):
+        return (
+            False,
+            "gas ultrapassou limite"
+        )
+
+    recompensa_conservadora = (
+        novo_call_reward_usd
+        * DESCONTO_SLIPPAGE_REAL
+    )
+
+    lucro_estimado = (
+        recompensa_conservadora
+        - custo_gas_usd
+    )
+
+    if (
+        lucro_estimado
+        < MARGEM_MINIMA_LUCRO_USD
+    ):
+        return (
+            False,
+            "lucro estimado deixou "
+            "de ser suficiente"
+        )
+
+    # --------------------------------------------------------
+    # SIMULAÇÃO FINAL
+    # --------------------------------------------------------
+
+    simulacao_ok, motivo = (
+        simular_harvest(
+            cofre
+        )
+    )
+
+    if not simulacao_ok:
+        return (
+            False,
+            motivo
+        )
+
+    return (
+        True,
+        "revalidação OK"
+    )
+
+
+# ============================================================
+# CONSTRUÇÃO DA TRANSAÇÃO
+# ============================================================
+
+def construir_transacao_harvest(
+    cofre
+):
+    contrato = (
+        contrato_harvest(
+            cofre
+        )
+    )
+
+    gas_limit, motivo = (
+        estimar_gas_harvest(
+            cofre
+        )
+    )
+
+    if gas_limit is None:
+        raise RuntimeError(
+            motivo
+        )
+
+    base_fee = (
+        obter_base_fee()
+    )
+
+    if base_fee is None:
+        raise RuntimeError(
+            "base fee indisponível"
+        )
+
+    priority_fee = (
+        obter_priority_fee()
+    )
+
+    max_fee = (
+        calcular_max_fee_per_gas(
+            base_fee,
+            priority_fee
+        )
+    )
+
+    if max_fee is None:
+        raise RuntimeError(
+            "max fee acima do limite"
+        )
+
+    nonce = (
+        w3.eth.get_transaction_count(
+            CONTA,
+            "pending"
+        )
+    )
+
+    tx = (
+        contrato
+        .functions
+        .harvest()
+        .build_transaction(
+            {
+                "from": CONTA,
+                "chainId": CHAIN_ID,
+                "nonce": nonce,
+                "gas": gas_limit,
+                "maxFeePerGas": max_fee,
+                "maxPriorityFeePerGas": priority_fee,
+            }
+        )
+    )
+
+    return tx
+
+
+# ============================================================
+# CÁLCULO DO GAS REAL
+# ============================================================
+
+def obter_gas_real_usd(
+    receipt
+):
+    try:
+        gas_used = int(
+            receipt["gasUsed"]
+        )
+
+        effective_gas_price = (
+            receipt.get(
+                "effectiveGasPrice"
+            )
+        )
+
+        if (
+            effective_gas_price
+            is None
+        ):
+            effective_gas_price = (
+                receipt.get(
+                    "gasPrice"
+                )
+            )
+
+        if (
+            effective_gas_price
+            is None
+        ):
+            return 0.0
+
+        custo_wei = (
+            gas_used
+            * int(
+                effective_gas_price
+            )
+        )
+
+        custo_eth = (
+            wei_para_eth(
+                custo_wei
+            )
+        )
+
+        return eth_para_usd(
+            custo_eth
+        )
+
+    except Exception as e:
+        log(
+            f"Erro calculando gas real: {e}"
+        )
+
+        return 0.0
+
+
+# ============================================================
+# MEDIÇÃO DE SALDOS
+# ============================================================
+
+def capturar_saldos():
+    return {
+        "eth_wei": obter_saldo_eth_wei(),
+        "weth_wei": obter_saldo_weth_wei(),
+    }
+
+
+def calcular_delta_saldos(
+    antes,
+    depois
+):
+    delta_eth_wei = (
+        int(
+            depois["eth_wei"]
+        )
+        - int(
+            antes["eth_wei"]
+        )
+    )
+
+    delta_weth_wei = (
+        int(
+            depois["weth_wei"]
+        )
+        - int(
+            antes["weth_wei"]
+        )
+    )
+
+    return (
+        delta_eth_wei,
+        delta_weth_wei
+    )
+
+
+# ============================================================
+# LUCRO REAL
+# ============================================================
+
+def calcular_resultado_real(
+    saldo_antes,
+    saldo_depois,
+    gas_real_usd
+):
+    delta_eth_wei, delta_weth_wei = (
+        calcular_delta_saldos(
+            saldo_antes,
+            saldo_depois
+        )
+    )
+
+    delta_eth = (
+        wei_para_eth(
+            delta_eth_wei
+        )
+    )
+
+    delta_weth = (
+        wei_para_eth(
+            delta_weth_wei
+        )
+    )
+
+    # A variação de ETH já inclui o gas pago.
+    #
+    # Portanto:
+    #
+    # delta ETH + delta WETH
+    #
+    # representa a variação líquida desses
+    # ativos na carteira.
+    #
+    lucro_liquido_usd = (
+        eth_para_usd(
+            delta_eth
+        )
+        + eth_para_usd(
+            delta_weth
+        )
+    )
+
+    # Reconstituição aproximada da recompensa
+    # bruta antes do gas.
+    recompensa_bruta_usd = (
+        lucro_liquido_usd
+        + gas_real_usd
+    )
+
+    return {
+        "delta_eth_wei":
+            delta_eth_wei,
+
+        "delta_weth_wei":
+            delta_weth_wei,
+
+        "delta_eth":
+            delta_eth,
+
+        "delta_weth":
+            delta_weth,
+
+        "lucro_liquido_usd":
+            lucro_liquido_usd,
+
+        "recompensa_bruta_usd":
+            recompensa_bruta_usd,
+
+        "gas_real_usd":
+            gas_real_usd,
+    }
+
+
+# ============================================================
+# VERIFICAÇÃO CALLREWARD X RESULTADO REAL
+# ============================================================
+
+def verificar_callreward_real(
+    call_reward_usd,
+    resultado
+):
+    if (
+        call_reward_usd is None
+        or call_reward_usd <= 0
+    ):
+        return {
+            "ok": False,
+            "motivo":
+                "callReward inválido",
+            "percentual": 0.0,
+        }
+
+    recompensa_real = float(
+        resultado[
+            "recompensa_bruta_usd"
+        ]
+    )
+
+    percentual = (
+        recompensa_real
+        / call_reward_usd
+    )
+
+    if (
+        abs(
+            recompensa_real
+            - call_reward_usd
+        )
+        < MIN_DIVERGENCIA_CALLREWARD_USD
+    ):
+        percentual = 1.0
+
+    if (
+        percentual
+        < MIN_CALLREWARD_REALIZACAO
+    ):
+        return {
+            "ok": False,
+            "motivo": (
+                "recompensa real abaixo "
+                "do percentual mínimo "
+                "do callReward"
+            ),
+            "percentual":
+                percentual,
+        }
+
+    return {
+        "ok": True,
+        "motivo": "callReward compatível",
+        "percentual":
+            percentual,
+    }
+
+
+# ============================================================
+# EXECUÇÃO REAL
+# ============================================================
+
+def executar_harvest_real(
+    cofre,
+    precheck
+):
+    global tx_pendente
+
+    if not MODO_ATIVO_ONCHAIN:
+        return {
+            "ok": False,
+            "status": "BLOQUEADO",
+            "motivo":
+                "modo on-chain não está autorizado",
+        }
+
+    # --------------------------------------------------------
+    # TRAVA EXTRA
+    # --------------------------------------------------------
+
+    if verificar_circuit_breaker():
+        return {
+            "ok": False,
+            "status": "BLOQUEADO",
+            "motivo":
+                "circuit breaker ativo",
+        }
+
+    if existe_tx_pendente():
+        return {
+            "ok": False,
+            "status": "BLOQUEADO",
+            "motivo":
+                "há TX pendente",
+        }
+
+    # --------------------------------------------------------
+    # REVALIDAÇÃO FINAL
+    # --------------------------------------------------------
+
+    revalidacao_ok, motivo = (
+        revalidar_antes_de_enviar(
+            cofre,
+            precheck
+        )
+    )
+
+    if not revalidacao_ok:
+        return {
+            "ok": False,
+            "status": "REJEITADO",
+            "motivo": motivo,
+        }
+
+    # --------------------------------------------------------
+    # SALDOS ANTES
+    # --------------------------------------------------------
+
+    saldo_antes = (
+        capturar_saldos()
+    )
+
+    # --------------------------------------------------------
+    # CONSTRUIR TRANSAÇÃO
+    # --------------------------------------------------------
+
+    try:
+        tx = (
+            construir_transacao_harvest(
+                cofre
+            )
+        )
+
+    except Exception as e:
+        return {
+            "ok": False,
+            "status": "ERRO",
+            "motivo":
+                f"falha construindo TX: {e}",
+        }
+
+    # --------------------------------------------------------
+    # ÚLTIMA TRAVA DE GAS
+    # --------------------------------------------------------
+
+    try:
+        max_fee = int(
+            tx["maxFeePerGas"]
+        )
+
+        limite_gas = (
+            gwei_para_wei(
+                MAX_GAS_PRICE_GWEI
+            )
+        )
+
+        if max_fee > limite_gas:
+            return {
+                "ok": False,
+                "status": "REJEITADO",
+                "motivo":
+                    "maxFeePerGas acima "
+                    "do limite",
+            }
+
+    except Exception as e:
+        return {
+            "ok": False,
+            "status": "ERRO",
+            "motivo":
+                f"erro validando gas: {e}",
+        }
+
+    # --------------------------------------------------------
+    # ASSINATURA
+    # --------------------------------------------------------
+
+    try:
+        conta_assinante = (
+            w3.eth.account.from_key(
+                PRIVATE_KEY
+            )
+        )
+
+        endereco_assinante = (
+            Web3.to_checksum_address(
+                conta_assinante.address
+            )
+        )
+
+        if (
+            endereco_assinante
+            != CONTA
+        ):
+            ativar_circuit_breaker(
+                "private key não corresponde à carteira"
+            )
+
+            return {
+                "ok": False,
+                "status": "BLOQUEADO",
+                "motivo":
+                    "inconsistência de carteira",
+            }
+
+        tx_assinada = (
+            w3.eth.account.sign_transaction(
+                tx,
+                PRIVATE_KEY
+            )
+        )
+
+    except Exception as e:
+        ativar_circuit_breaker(
+            "falha ao assinar transação"
+        )
+
+        return {
+            "ok": False,
+            "status": "ERRO",
+            "motivo":
+                f"falha assinatura: {e}",
+        }
+
+    # --------------------------------------------------------
+    # ENVIO
+    # --------------------------------------------------------
+
+    try:
+        tx_hash = (
+            w3.eth.send_raw_transaction(
+                tx_assinada.raw_transaction
+            )
+        )
+
+        tx_hash_hex = (
+            tx_hash.hex()
+        )
+
+        registrar_tx_pendente(
+            tx_hash_hex,
+            cofre
+        )
+
+        log(
+            f"🚀 TX enviada: "
+            f"{tx_hash_hex}"
+        )
+
+    except Exception as e:
+        ativar_circuit_breaker(
+            "falha ao enviar transação"
+        )
+
+        return {
+            "ok": False,
+            "status": "ERRO_ENVIO",
+            "motivo":
+                f"falha envio: {e}",
+        }
+
+    # --------------------------------------------------------
+    # AGUARDAR CONFIRMAÇÃO
+    # --------------------------------------------------------
+
+    try:
+        receipt = (
+            w3.eth.wait_for_transaction_receipt(
+                tx_hash,
+                timeout=TIMEOUT_TX_SEG
+            )
+        )
+
+    except TimeExhausted:
+        ativar_circuit_breaker(
+            "transação não confirmou dentro do timeout"
+        )
+
+        return {
+            "ok": False,
+            "status": "TIMEOUT",
+            "motivo":
+                "TX não confirmou dentro do prazo",
+            "tx_hash":
+                tx_hash_hex,
+        }
+
+    except Exception as e:
+        ativar_circuit_breaker(
+            "erro aguardando confirmação"
+        )
+
+        return {
+            "ok": False,
+            "status": "ERRO_CONFIRMACAO",
+            "motivo":
+                f"erro confirmação: {e}",
+            "tx_hash":
+                tx_hash_hex,
+        }
+
+    finally:
+        # A TX deixou de estar pendente
+        # após o wait_for_transaction_receipt.
+        limpar_tx_pendente()
+
+    # --------------------------------------------------------
+    # STATUS DA RECEIPT
+    # --------------------------------------------------------
+
+    try:
+        status_receipt = int(
+            receipt["status"]
+        )
+    except Exception:
+        status_receipt = 0
+
+    if status_receipt != 1:
+        registrar_falha_sem_lucro_cofre(
+            cofre,
+            "transação revertida"
+        )
+
+        ativar_circuit_breaker(
+            "transação revertida"
+        )
+
+        registrar_operacao(
+            cofre,
+            "REVERT",
+            "TX revertida",
+            0.0,
+            0.0,
+            tx_hash_hex
+        )
+
+        return {
+            "ok": False,
+            "status": "REVERT",
+            "motivo":
+                "transação revertida",
+            "tx_hash":
+                tx_hash_hex,
+        }
+
+    # --------------------------------------------------------
+    # GAS REAL
+    # --------------------------------------------------------
+
+    gas_real_usd = (
+        obter_gas_real_usd(
+            receipt
+        )
+    )
+
+    # --------------------------------------------------------
+    # PEQUENA ESPERA PARA ATUALIZAÇÃO
+    # --------------------------------------------------------
+
+    time.sleep(
+        1.0
+    )
+
+    # --------------------------------------------------------
+    # SALDO DEPOIS
+    # --------------------------------------------------------
+
+    saldo_depois = (
+        capturar_saldos()
+    )
+
+    resultado = (
+        calcular_resultado_real(
+            saldo_antes,
+            saldo_depois,
+            gas_real_usd
+        )
+    )
+
+    # --------------------------------------------------------
+    # COMPARAÇÃO COM CALLREWARD
+    # --------------------------------------------------------
+
+    call_reward_usd = (
+        precheck.get(
+            "call_reward_usd"
+        )
+    )
+
+    verificacao = (
+        verificar_callreward_real(
+            call_reward_usd,
+            resultado
+        )
+    )
+
+    percentual = (
+        verificacao[
+            "percentual"
+        ]
+    )
+
+    lucro_liquido = float(
+        resultado[
+            "lucro_liquido_usd"
+        ]
+    )
+
+    # --------------------------------------------------------
+    # REGISTRO DE GAS
+    # --------------------------------------------------------
+
+    global gas_total_usd
+
+    with _lock:
+        gas_total_usd += (
+            gas_real_usd
+        )
+
+    # --------------------------------------------------------
+    # SE A RECOMPENSA REAL FOI RUIM
+    # --------------------------------------------------------
+
+    if not verificacao["ok"]:
+
+        registrar_falha_sem_lucro_cofre(
+            cofre,
+            verificacao["motivo"]
+        )
+
+        registrar_operacao(
+            cofre,
+            "RECOMPENSA_DIVERGENTE",
+            (
+                f"callReward={usd(call_reward_usd)} | "
+                f"real={usd(resultado['recompensa_bruta_usd'])} | "
+                f"realização={percentual * 100:.2f}% | "
+                f"gas={usd(gas_real_usd)}"
+            ),
+            lucro_liquido,
+            gas_real_usd,
+            tx_hash_hex
+        )
+
+        return {
+            "ok": False,
+            "status":
+                "RECOMPENSA_DIVERGENTE",
+            "motivo":
+                verificacao["motivo"],
+            "tx_hash":
+                tx_hash_hex,
+            "resultado":
+                resultado,
+            "percentual":
+                percentual,
+        }
+
+    # --------------------------------------------------------
+    # LUCRO NEGATIVO
+    # --------------------------------------------------------
+
+    if lucro_liquido <= 0:
+
+        registrar_falha_sem_lucro_cofre(
+            cofre,
+            "harvest confirmado sem lucro líquido"
+        )
+
+        registrar_perda_diaria(
+            abs(
+                lucro_liquido
+            )
+        )
+
+        registrar_operacao(
+            cofre,
+            "SEM_LUCRO",
+            (
+                f"callReward={usd(call_reward_usd)} | "
+                f"recompensa_real={usd(resultado['recompensa_bruta_usd'])} | "
+                f"gas={usd(gas_real_usd)}"
+            ),
+            lucro_liquido,
+            gas_real_usd,
+            tx_hash_hex
+        )
+
+        return {
+            "ok": False,
+            "status": "SEM_LUCRO",
+            "motivo":
+                "TX confirmou, mas não houve lucro líquido",
+            "tx_hash":
+                tx_hash_hex,
+            "resultado":
+                resultado,
+        }
+
+    # --------------------------------------------------------
+    # SUCESSO REAL
+    # --------------------------------------------------------
+
+    limpar_falhas_cofre(
+        cofre
+    )
+
+    registrar_confirmacao_confiavel(
+        cofre
+    )
+
+    registrar_operacao(
+        cofre,
+        "LUCRO_REAL",
+        (
+            f"callReward={usd(call_reward_usd)} | "
+            f"recompensa_real={usd(resultado['recompensa_bruta_usd'])} | "
+            f"realização={percentual * 100:.2f}% | "
+            f"gas={usd(gas_real_usd)} | "
+            f"ETH Δ={resultado['delta_eth']:.8f} | "
+            f"WETH Δ={resultado['delta_weth']:.8f}"
+        ),
+        lucro_liquido,
+        gas_real_usd,
+        tx_hash_hex
+    )
+
+    return {
+        "ok": True,
+        "status": "LUCRO_REAL",
+        "motivo":
+            "harvest confirmado e lucro real positivo",
+        "tx_hash":
+            tx_hash_hex,
+        "resultado":
+            resultado,
+        "percentual":
+            percentual,
+    }
