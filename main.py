@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -14,7 +15,7 @@ HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "60"))
 MIN_SCORE = int(os.getenv("MIN_SCORE", "80"))
 MIN_RR = float(os.getenv("MIN_RR", "2.0"))
-DB_PATH = os.getenv("DB_PATH", "/tmp/gold_scanner_v4_rebal.db")
+DB_PATH = os.getenv("DB_PATH", "/tmp/gold_scanner_v4_2_bb.db")
 COIN_CANDIDATES = [
     c.strip()
     for c in os.getenv("GOLD_COIN_CANDIDATES", "xyz:GOLD,GOLD").split(",")
@@ -23,12 +24,18 @@ COIN_CANDIDATES = [
 
 # Parâmetros da Banca e Rebalanceamento (Quarta: $65 | Sábado: $200)
 INITIAL_BANKROLL_USD = float(os.getenv("TEST_BANKROLL_USD", "65.0"))
-SLICE_MARGIN_PCT = float(os.getenv("SLICE_MARGIN_PCT", "15.0"))  # ~15% da banca por fatia de rebalanceamento (~$9.75 nos $65)
-MAX_TOTAL_MARGIN_PCT = float(os.getenv("MAX_TOTAL_MARGIN_PCT", "85.0"))  # reserva 15% de margem livre de segurança
+SLICE_MARGIN_PCT = float(os.getenv("SLICE_MARGIN_PCT", "15.0"))
+MAX_TOTAL_MARGIN_PCT = float(os.getenv("MAX_TOTAL_MARGIN_PCT", "85.0"))
 LEVERAGE_X = float(os.getenv("LEVERAGE_X", "1.0"))
 DAILY_MAX_LOSS_PCT = float(os.getenv("DAILY_MAX_LOSS_PCT", "6.0"))
 
-app = FastAPI(title="Gold Perp Scanner V4.1 — Rebalanceamento & Score 80+")
+# Parâmetros do BB %b (apoio sem trava)
+BB_PERIOD = int(os.getenv("BB_PERIOD", "20"))
+BB_STD_DEV = float(os.getenv("BB_STD_DEV", "2.0"))
+BB_LONG_MIN = float(os.getenv("BB_LONG_MIN", "0.96"))
+BB_SHORT_MAX = float(os.getenv("BB_SHORT_MAX", "0.03"))
+
+app = FastAPI(title="Gold Perp Scanner V4.2 — Rebalanceamento + BB %b")
 
 LATEST_STATE: Dict[str, Any] = {
     "status": "starting",
@@ -256,7 +263,6 @@ def process_rebalance_cycle(
             return None, f"ABERTA (Médio ${float(open_pos['avg_entry_price']):.2f} | #{reb})", None, bankroll
         return None, "SEM ORDEM (IGNORA)", None, bankroll
 
-    # Se já há posição aberta na direção oposta, aguarda encerrar antes de virar a mão
     if open_pos and open_pos["direction"] != snap["direction"]:
         return (
             None,
@@ -281,7 +287,6 @@ def process_rebalance_cycle(
 
     with sqlite3.connect(DB_PATH) as conn:
         if not open_pos:
-            # Abre a primeira fatia da posição
             conn.execute(
                 """
                 INSERT INTO paper_positions (
@@ -311,7 +316,6 @@ def process_rebalance_cycle(
             )
             return add_alloc, label, None, bankroll
 
-        # Rebalanceia posição existente na mesma direção: recalcula preço médio, Stop e Alvo 1
         old_entry = float(open_pos["avg_entry_price"])
         old_size = float(open_pos["position_size_usd"])
         old_alloc = float(open_pos["allocated_usd"])
@@ -324,7 +328,6 @@ def process_rebalance_cycle(
         )
         new_reb = old_reb + 1
 
-        # Mantém a distância técnica proporcional (1:2) a partir do novo preço médio
         stop_dist = abs(float(snap["entry"]) - float(snap["stop"]))
         if snap["direction"] == "LONG":
             new_stop = round(new_avg_entry - stop_dist, 2)
@@ -447,6 +450,27 @@ def calc_rsi(values: List[float], period: int = 14) -> float:
         return 100.0 if avg_gain > 0 else 50.0
     rs = avg_gain / avg_loss
     return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def calc_bb_pct_b(
+    values: List[float], period: int = BB_PERIOD, std_mult: float = BB_STD_DEV
+) -> Optional[float]:
+    """Calcula Bollinger Bands %B = (Close - Lower) / (Upper - Lower)."""
+    if len(values) < period:
+        return None
+    window = values[-period:]
+    mid = sum(window) / period
+    variance = sum((x - mid) ** 2 for x in window) / period
+    std = math.sqrt(variance)
+    if std == 0.0:
+        return 0.5
+    upper = mid + std_mult * std
+    lower = mid - std_mult * std
+    band_width = upper - lower
+    if band_width == 0.0:
+        return 0.5
+    pct_b = (values[-1] - lower) / band_width
+    return round(pct_b, 2)
 
 
 def calc_atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> float:
@@ -604,6 +628,9 @@ def evaluate_gold_setup(
     struct_1h, _ = market_structure(c1h["high"], c1h["low"], close_1h)
     struct_15m, breakout_15m = market_structure(high_15m, low_15m, close_15m)
 
+    bb_pct_b_15m = calc_bb_pct_b(close_15m, BB_PERIOD, BB_STD_DEV)
+    bb_pct_b_1h = calc_bb_pct_b(close_1h, BB_PERIOD, BB_STD_DEV)
+
     bull_votes = int(bull_1h) + int(bull_15m) + int("HIGHER HIGH" in struct_1h) + int("HIGHER HIGH" in struct_15m) + int(imbalance_top5_pct > 5)
     bear_votes = int(bear_1h) + int(bear_15m) + int("LOWER HIGH" in struct_1h) + int("LOWER HIGH" in struct_15m) + int(imbalance_top5_pct < -5)
 
@@ -644,7 +671,7 @@ def evaluate_gold_setup(
             reasons.append("Rompimento 15M")
     trend_score = min(35, trend_score)
 
-    # 2. Momentum (25 pts)
+    # 2. Momentum + BB %b de apoio (sem trava)
     rsi_1h = calc_rsi(close_1h, 14)
     rsi_15m = calc_rsi(close_15m, 14)
     if len(vol_15m) > 22:
@@ -659,6 +686,7 @@ def evaluate_gold_setup(
     last_red = close_15m[-1] < open_15m[-1]
 
     momentum_score = 0
+    bb_bonus = 0
     if direction == "LONG":
         if 45.0 <= rsi_15m <= 68.0:
             momentum_score += 8
@@ -673,6 +701,12 @@ def evaluate_gold_setup(
         if last_green:
             momentum_score += 5
             reasons.append("Candle 15M comprador")
+        if bb_pct_b_15m is not None:
+            if bb_pct_b_15m >= BB_LONG_MIN:
+                bb_bonus += 4
+                reasons.append(f"BB %b {bb_pct_b_15m:.2f} (impulso alta)")
+            else:
+                reasons.append(f"BB %b {bb_pct_b_15m:.2f}")
     elif direction == "SHORT":
         if 32.0 <= rsi_15m <= 55.0:
             momentum_score += 8
@@ -687,6 +721,16 @@ def evaluate_gold_setup(
         if last_red:
             momentum_score += 5
             reasons.append("Candle 15M vendedor")
+        if bb_pct_b_15m is not None:
+            if bb_pct_b_15m <= BB_SHORT_MAX:
+                bb_bonus += 4
+                reasons.append(f"BB %b {bb_pct_b_15m:.2f} (pressão queda)")
+            else:
+                reasons.append(f"BB %b {bb_pct_b_15m:.2f}")
+    else:
+        if bb_pct_b_15m is not None:
+            reasons.append(f"BB %b {bb_pct_b_15m:.2f}")
+
     momentum_score = min(25, momentum_score)
 
     # 3. Fluxo (20 pts)
@@ -741,7 +785,7 @@ def evaluate_gold_setup(
         rr2 = round((entry - target2) / risk_dist, 2)
         risk_score = 20 if rr1 >= MIN_RR else 0
 
-    total_score = int(trend_score + momentum_score + flow_score + risk_score)
+    total_score = min(100, int(trend_score + momentum_score + flow_score + risk_score + bb_bonus))
     rr_ok = (rr1 is not None) and (rr1 >= MIN_RR)
     score_ok = (total_score >= MIN_SCORE) and (direction in ("LONG", "SHORT"))
     decision = "ALERTA" if (score_ok and rr_ok) else "IGNORA"
@@ -774,6 +818,8 @@ def evaluate_gold_setup(
             "struct_15m": struct_15m,
             "rsi_1h": rsi_1h,
             "rsi_15m": rsi_15m,
+            "bb_pct_b_15m": bb_pct_b_15m,
+            "bb_pct_b_1h": bb_pct_b_1h,
             "vol_ratio_15m": vol_ratio,
             "imbalance_top5_pct": round(imbalance_top5_pct, 2),
             "spread_pct": round(spread_pct, 4),
@@ -817,13 +863,8 @@ async def scanner_loop() -> None:
                                 break
 
                 snap = evaluate_gold_setup(active_coin, c1h, c15m, book_res, asset_ctx)
-
-                # 1. Verifica se a posição consolidada bateu no Stop ou Alvo 1
                 closed_pos = check_exit_open_position(snap["price"], snap["timestamp_utc"])
-
-                # 2. Compra/vende e rebalanceia automaticamente quando Score >= 80
                 allocated_usd, trade_status, pnl_now, bankroll_now = process_rebalance_cycle(snap, closed_pos)
-
                 save_log(snap, allocated_usd, trade_status, pnl_now, bankroll_now)
 
                 LATEST_STATE["status"] = "running"
@@ -866,7 +907,7 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gold Perp Scanner V4.1 — Rebalanceamento & Score 80+</title>
+  <title>Gold Perp Scanner V4.2 — Rebalanceamento & BB %b</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #111317; color: #f2f4f8; margin: 0; padding: 16px; }
     .card { background: #1a1e26; border: 1px solid #2b313e; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
@@ -889,7 +930,7 @@ def dashboard() -> str:
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
       <div>
-        <h2 style="margin:0;">GOLD PERP — SCANNER V4.1 (REBALANCEAMENTO / SCORE 80+)</h2>
+        <h2 style="margin:0;">GOLD PERP — SCANNER V4.2 (REBALANCEAMENTO + BB %b)</h2>
         <div id="meta-line" class="muted">Carregando...</div>
       </div>
       <div class="warn">⚠️ PAPER TRADING — Nenhuma ordem real enviada</div>
@@ -969,6 +1010,9 @@ def dashboard() -> str:
           const dirClass = s.direction === 'LONG' ? 'long' : (s.direction === 'SHORT' ? 'short' : 'neutro');
           const icon = s.direction === 'LONG' ? '🟢' : (s.direction === 'SHORT' ? '🔴' : '⚪');
           const m = s.metrics || {};
+          const bbStr = (m.bb_pct_b_15m !== null && m.bb_pct_b_15m !== undefined)
+            ? Number(m.bb_pct_b_15m).toFixed(2)
+            : '-';
           document.getElementById('main-signal').innerHTML = `
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
               <div>
@@ -982,10 +1026,11 @@ def dashboard() -> str:
               <div><div class="muted">Stop (1x)</div><strong>${s.stop ? '$' + Number(s.stop).toFixed(2) : '-'}</strong></div>
               <div><div class="muted">Alvo 1 (2x) / Alvo 2 (4x)</div><strong>${s.target1 ? '$' + Number(s.target1).toFixed(2) + ' / $' + Number(s.target2).toFixed(2) : '-'}</strong></div>
               <div><div class="muted">Risco/Retorno</div><strong>${s.rr1 ? '1:' + s.rr1 + ' / 1:' + s.rr2 : '-'}</strong></div>
+              <div><div class="muted">BB %b (15M)</div><strong>${bbStr}</strong></div>
               <div><div class="muted">Alavancagem</div><strong>${s.leverage}</strong></div>
             </div>
             <div class="muted">
-              1H: ${m.bias_1h} (RSI ${m.rsi_1h}) | 15M: ${m.bias_15m} (RSI ${m.rsi_15m}, Vol fechado ${m.vol_ratio_15m}x) | Book Top5: ${m.imbalance_top5_pct}%
+              1H: ${m.bias_1h} (RSI ${m.rsi_1h}) | 15M: ${m.bias_15m} (RSI ${m.rsi_15m}, BB %b ${bbStr}, Vol fechado ${m.vol_ratio_15m}x) | Book Top5: ${m.imbalance_top5_pct}%
             </div>
           `;
         }
