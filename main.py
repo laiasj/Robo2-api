@@ -1,6 +1,5 @@
 import asyncio
 import json
-import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -13,25 +12,25 @@ from fastapi.responses import HTMLResponse, JSONResponse
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "60"))
-MIN_SCORE = int(os.getenv("MIN_SCORE", "70"))
+MIN_SCORE = int(os.getenv("MIN_SCORE", "80"))
 MIN_RR = float(os.getenv("MIN_RR", "2.0"))
-DB_PATH = os.getenv("DB_PATH", "/tmp/gold_scanner_v3.db")
+DB_PATH = os.getenv("DB_PATH", "/tmp/gold_scanner_v4.db")
 COIN_CANDIDATES = [
     c.strip()
     for c in os.getenv("GOLD_COIN_CANDIDATES", "xyz:GOLD,GOLD").split(",")
     if c.strip()
 ]
 
-# Parâmetros da Banca de Teste (Quarta: $65 | Sábado: $200)
+# Parâmetros da Banca e Gestão de Risco (Quarta: $65 | Sábado: $200)
 INITIAL_BANKROLL_USD = float(os.getenv("TEST_BANKROLL_USD", "65.0"))
 RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "2.0"))
 MAX_MARGIN_PCT = float(os.getenv("MAX_MARGIN_PCT", "25.0"))
 LEVERAGE_X = float(os.getenv("LEVERAGE_X", "1.0"))
+MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", "3"))
+MIN_SECONDS_BETWEEN_ENTRIES = int(os.getenv("MIN_SECONDS_BETWEEN_ENTRIES", "180"))
+DAILY_MAX_LOSS_PCT = float(os.getenv("DAILY_MAX_LOSS_PCT", "6.0"))
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-app = FastAPI(title="Gold Perp Scanner V3 — Paper Trading")
+app = FastAPI(title="Gold Perp Scanner V4 — Paper Trading (3 Slots)")
 
 LATEST_STATE: Dict[str, Any] = {
     "status": "starting",
@@ -93,116 +92,192 @@ def init_db() -> None:
         conn.commit()
 
 
-def get_paper_summary() -> Dict[str, Any]:
+def get_paper_summary(current_price: Optional[float] = None) -> Dict[str, Any]:
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        open_trade = conn.execute(
-            "SELECT * FROM paper_trades WHERE status = 'ABERTA' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        closed_rows = conn.execute(
-            "SELECT pnl_usd, status FROM paper_trades WHERE status != 'ABERTA'"
+        open_rows = conn.execute(
+            "SELECT * FROM paper_trades WHERE status = 'ABERTA' ORDER BY id ASC"
         ).fetchall()
+        closed_rows = conn.execute(
+            "SELECT * FROM paper_trades WHERE status != 'ABERTA' ORDER BY id DESC"
+        ).fetchall()
+        last_trade_row = conn.execute(
+            "SELECT * FROM paper_trades ORDER BY id DESC LIMIT 1"
+        ).fetchone()
 
     realized_pnl = sum(float(r["pnl_usd"] or 0.0) for r in closed_rows)
+    daily_pnl = sum(
+        float(r["pnl_usd"] or 0.0)
+        for r in closed_rows
+        if str(r["closed_at"] or "").startswith(today_prefix)
+    )
     wins = sum(1 for r in closed_rows if r["status"] == "WIN")
     losses = sum(1 for r in closed_rows if r["status"] == "LOSS")
     current_bankroll = round(INITIAL_BANKROLL_USD + realized_pnl, 2)
 
+    open_trades: List[Dict[str, Any]] = []
+    floating_pnl_total = 0.0
+    allocated_total = 0.0
+
+    for r in open_rows:
+        t = dict(r)
+        allocated_total += float(t["allocated_usd"] or 0.0)
+        if current_price and current_price > 0:
+            entry = float(t["entry_price"])
+            pos_usd = float(t["position_size_usd"])
+            pct = (
+                ((current_price - entry) / entry)
+                if t["direction"] == "LONG"
+                else ((entry - current_price) / entry)
+            )
+            fpnl = round(pos_usd * pct, 2)
+        else:
+            fpnl = 0.0
+        t["floating_pnl"] = fpnl
+        t["label"] = "🧪 TESTE COMPRA" if t["direction"] == "LONG" else "🧪 TESTE VENDA"
+        floating_pnl_total += fpnl
+        open_trades.append(t)
+
+    daily_loss_limit = round(INITIAL_BANKROLL_USD * (DAILY_MAX_LOSS_PCT / 100.0), 2)
+    daily_halted = daily_pnl <= -daily_loss_limit
+
+    last_event = None
+    if last_trade_row:
+        lt = dict(last_trade_row)
+        side_txt = "COMPRA (LONG)" if lt["direction"] == "LONG" else "VENDA (SHORT)"
+        if lt["status"] == "ABERTA":
+            last_event = f"🧪 TESTE {side_txt} ABERTA @ ${float(lt['entry_price']):.2f} (${float(lt['allocated_usd']):.2f})"
+        else:
+            last_event = (
+                f"🧪 TESTE SAÍDA {lt['status']} ({side_txt}) @ ${float(lt['exit_price']):.2f} "
+                f"({float(lt['pnl_usd']):+.2f})"
+            )
+
     return {
         "initial_bankroll": round(INITIAL_BANKROLL_USD, 2),
         "current_bankroll": current_bankroll,
+        "free_margin": round(max(0.0, current_bankroll - allocated_total), 2),
+        "allocated_total": round(allocated_total, 2),
         "realized_pnl": round(realized_pnl, 2),
-        "total_closed": len(closed_rows),
+        "daily_pnl": round(daily_pnl, 2),
+        "daily_loss_limit": daily_loss_limit,
+        "daily_halted": daily_halted,
+        "floating_pnl": round(floating_pnl_total, 2),
         "wins": wins,
         "losses": losses,
-        "open_trade": dict(open_trade) if open_trade else None,
+        "open_count": len(open_trades),
+        "max_slots": MAX_OPEN_TRADES,
+        "open_trades": open_trades,
+        "last_event": last_event,
     }
 
 
-def update_open_paper_trade(current_price: float, now_iso: str) -> Optional[Dict[str, Any]]:
+def update_open_paper_trades(current_price: float, now_iso: str) -> List[Dict[str, Any]]:
+    closed_now: List[Dict[str, Any]] = []
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM paper_trades WHERE status = 'ABERTA' ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if not row:
-            return None
+        rows = conn.execute(
+            "SELECT * FROM paper_trades WHERE status = 'ABERTA' ORDER BY id ASC"
+        ).fetchall()
 
-        trade = dict(row)
-        direction = trade["direction"]
-        entry = float(trade["entry_price"])
-        stop = float(trade["stop_price"])
-        target1 = float(trade["target1_price"])
-        pos_usd = float(trade["position_size_usd"])
+        for row in rows:
+            trade = dict(row)
+            direction = trade["direction"]
+            entry = float(trade["entry_price"])
+            stop = float(trade["stop_price"])
+            target1 = float(trade["target1_price"])
+            pos_usd = float(trade["position_size_usd"])
 
-        new_status = None
-        exit_px = None
+            new_status = None
+            exit_px = None
 
-        if direction == "LONG":
-            if current_price <= stop:
-                new_status = "LOSS"
-                exit_px = stop
-            elif current_price >= target1:
-                new_status = "WIN"
-                exit_px = target1
-        elif direction == "SHORT":
-            if current_price >= stop:
-                new_status = "LOSS"
-                exit_px = stop
-            elif current_price <= target1:
-                new_status = "WIN"
-                exit_px = target1
+            if direction == "LONG":
+                if current_price <= stop:
+                    new_status = "LOSS"
+                    exit_px = stop
+                elif current_price >= target1:
+                    new_status = "WIN"
+                    exit_px = target1
+            elif direction == "SHORT":
+                if current_price >= stop:
+                    new_status = "LOSS"
+                    exit_px = stop
+                elif current_price <= target1:
+                    new_status = "WIN"
+                    exit_px = target1
 
-        if new_status and exit_px is not None:
-            pct_move = ((exit_px - entry) / entry) if direction == "LONG" else ((entry - exit_px) / entry)
-            pnl = round(pos_usd * pct_move, 2)
-            conn.execute(
-                """
-                UPDATE paper_trades
-                SET status = ?, closed_at = ?, exit_price = ?, pnl_usd = ?
-                WHERE id = ?
-                """,
-                (new_status, now_iso, exit_px, pnl, trade["id"]),
-            )
-            conn.execute(
-                """
-                UPDATE signal_logs
-                SET trade_status = ?, pnl_usd = ?, bankroll_after = COALESCE(bankroll_after, 0) + ?
-                WHERE id = (SELECT MAX(id) FROM signal_logs WHERE trade_status = 'ABERTA')
-                """,
-                (f"{new_status} (${exit_px:.2f})", pnl, pnl),
-            )
-            conn.commit()
-            trade["status"] = new_status
-            trade["exit_price"] = exit_px
-            trade["pnl_usd"] = pnl
-            return trade
+            if new_status and exit_px is not None:
+                pct_move = (
+                    ((exit_px - entry) / entry)
+                    if direction == "LONG"
+                    else ((entry - exit_px) / entry)
+                )
+                pnl = round(pos_usd * pct_move, 2)
+                conn.execute(
+                    """
+                    UPDATE paper_trades
+                    SET status = ?, closed_at = ?, exit_price = ?, pnl_usd = ?
+                    WHERE id = ?
+                    """,
+                    (new_status, now_iso, exit_px, pnl, trade["id"]),
+                )
+                trade["status"] = new_status
+                trade["exit_price"] = exit_px
+                trade["pnl_usd"] = pnl
+                closed_now.append(trade)
 
-        # Calcula PnL flutuante enquanto aberta
-        pct_float = ((current_price - entry) / entry) if direction == "LONG" else ((entry - current_price) / entry)
-        trade["floating_pnl"] = round(pos_usd * pct_float, 2)
-        return trade
+        conn.commit()
+    return closed_now
 
 
-def open_paper_trade_if_free(snap: Dict[str, Any]) -> Tuple[Optional[float], str, float]:
-    summary = get_paper_summary()
+def process_paper_cycle(
+    snap: Dict[str, Any], closed_now: List[Dict[str, Any]]
+) -> Tuple[Optional[float], str, Optional[float], float]:
+    summary = get_paper_summary(snap["price"])
     bankroll = summary["current_bankroll"]
+    open_count = summary["open_count"]
 
-    if summary["open_trade"] is not None:
-        return None, "POSIÇÃO JÁ ABERTA", bankroll
+    if closed_now:
+        total_closed_pnl = round(sum(float(t["pnl_usd"] or 0.0) for t in closed_now), 2)
+        last_c = closed_now[-1]
+        status_label = f"🧪 TESTE SAÍDA {last_c['status']} (${float(last_c['exit_price']):.2f})"
+        return None, status_label, total_closed_pnl, bankroll
+
+    if summary["daily_halted"]:
+        return None, f"TRAVA DIÁRIA (-{DAILY_MAX_LOSS_PCT:.0f}%)", None, bankroll
 
     if snap["decision"] != "ALERTA" or not snap.get("entry") or not snap.get("stop"):
-        return None, "AGUARDANDO", bankroll
+        if open_count > 0:
+            return None, f"ABERTAS ({open_count}/{MAX_OPEN_TRADES})", None, bankroll
+        return None, "SEM ORDEM (IGNORA)", None, bankroll
+
+    if open_count >= MAX_OPEN_TRADES:
+        return None, f"LOTADO ({open_count}/{MAX_OPEN_TRADES})", None, bankroll
+
+    # Evita abrir 3 entradas no mesmo minuto seguidamente
+    if summary["open_trades"]:
+        last_opened_str = summary["open_trades"][-1]["opened_at"].replace(" UTC", "")
+        try:
+            last_dt = datetime.strptime(last_opened_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            now_dt = datetime.strptime(snap["timestamp_utc"].replace(" UTC", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            if (now_dt - last_dt).total_seconds() < MIN_SECONDS_BETWEEN_ENTRIES:
+                return None, f"AGUARDANDO INTERVALO ({open_count}/{MAX_OPEN_TRADES})", None, bankroll
+        except ValueError:
+            pass
 
     entry = float(snap["entry"])
     stop = float(snap["stop"])
-    stop_dist_pct = abs(entry - stop) / entry if entry > 0 else 0.005
-    stop_dist_pct = max(stop_dist_pct, 0.001)
+    stop_dist_pct = max(abs(entry - stop) / entry if entry > 0 else 0.005, 0.001)
 
     risk_usd = round(bankroll * (RISK_PER_TRADE_PCT / 100.0), 2)
     raw_position_usd = risk_usd / stop_dist_pct
     max_margin_usd = bankroll * (MAX_MARGIN_PCT / 100.0)
-    allocated_usd = round(min(max_margin_usd, raw_position_usd / LEVERAGE_X), 2)
+    allocated_usd = round(min(max_margin_usd, raw_position_usd / LEVERAGE_X, summary["free_margin"]), 2)
+
+    if allocated_usd < 1.0:
+        return None, f"MARGEM INSUFICIENTE ({open_count}/{MAX_OPEN_TRADES})", None, bankroll
+
     position_size_usd = round(allocated_usd * LEVERAGE_X, 2)
 
     with sqlite3.connect(DB_PATH) as conn:
@@ -229,7 +304,13 @@ def open_paper_trade_if_free(snap: Dict[str, Any]) -> Tuple[Optional[float], str
         )
         conn.commit()
 
-    return allocated_usd, "ABERTA", bankroll
+    new_slot = open_count + 1
+    action_label = (
+        f"🧪 TESTE COMPRA ({new_slot}/{MAX_OPEN_TRADES})"
+        if snap["direction"] == "LONG"
+        else f"🧪 TESTE VENDA ({new_slot}/{MAX_OPEN_TRADES})"
+    )
+    return allocated_usd, action_label, None, bankroll
 
 
 def save_log(
@@ -511,7 +592,7 @@ def evaluate_gold_setup(
             reasons.append("Rompimento 15M")
     trend_score = min(35, trend_score)
 
-    # 2. Momentum (25 pts) — usando último candle 15M fechado [-2] para volume real
+    # 2. Momentum (25 pts) — usando último candle 15M fechado [-2]
     rsi_1h = calc_rsi(close_1h, 14)
     rsi_15m = calc_rsi(close_15m, 14)
     if len(vol_15m) > 22:
@@ -576,7 +657,7 @@ def evaluate_gold_setup(
             flow_score += 7
     flow_score = min(20, flow_score)
 
-    # 4. Risco (20 pts)
+    # 4. Risco (20 pts) — 1:2 (Stop 1 parte / Alvo 1 2 partes)
     atr_15m = max(calc_atr(high_15m, low_15m, close_15m, 14), price * 0.001)
     recent_low = min(low_15m[-16:]) if len(low_15m) >= 16 else min(low_15m)
     recent_high = max(high_15m[-16:]) if len(high_15m) >= 16 else max(high_15m)
@@ -685,14 +766,11 @@ async def scanner_loop() -> None:
 
                 snap = evaluate_gold_setup(active_coin, c1h, c15m, book_res, asset_ctx)
 
-                # 1. Verifica se posição virtual aberta bateu Stop ou Alvo 1
-                closed_or_open = update_open_paper_trade(snap["price"], snap["timestamp_utc"])
+                # 1. Atualiza saídas de posições virtuais que bateram Stop ou Alvo 1
+                closed_now = update_open_paper_trades(snap["price"], snap["timestamp_utc"])
 
-                # 2. Se estiver livre e der ALERTA, abre 1 entrada simulada
-                allocated_usd, trade_status, bankroll_now = open_paper_trade_if_free(snap)
-                pnl_now = None
-                if closed_or_open and closed_or_open.get("status") in ("WIN", "LOSS"):
-                    pnl_now = closed_or_open.get("pnl_usd")
+                # 2. Gerencia entradas de 3 em 3 com Score >= 80
+                allocated_usd, trade_status, pnl_now, bankroll_now = process_paper_cycle(snap, closed_now)
 
                 save_log(snap, allocated_usd, trade_status, pnl_now, bankroll_now)
 
@@ -717,10 +795,12 @@ async def on_startup() -> None:
 # ---------------- ROTAS API + PAINEL WEB ----------------
 @app.get("/api/status")
 def api_status() -> JSONResponse:
+    snap = LATEST_STATE.get("snapshot") or {}
+    current_px = snap.get("price")
     return JSONResponse(
         {
             "state": LATEST_STATE,
-            "paper": get_paper_summary(),
+            "paper": get_paper_summary(current_px),
             "logs": fetch_recent_logs(limit=60),
         }
     )
@@ -734,11 +814,11 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gold Perp Scanner V3 — Simulação Realista</title>
+  <title>Gold Perp Scanner V4 — 3 Slots & Score 80+</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #111317; color: #f2f4f8; margin: 0; padding: 16px; }
     .card { background: #1a1e26; border: 1px solid #2b313e; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; }
     .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 12px; }
     .long { background: #133826; color: #4ade80; }
     .short { background: #3b171d; color: #f87171; }
@@ -746,6 +826,7 @@ def dashboard() -> str:
     .win { color: #4ade80; font-weight: 700; }
     .loss { color: #f87171; font-weight: 700; }
     .warn { background: #3b2f13; color: #fbbf24; font-size: 12px; padding: 8px 12px; border-radius: 8px; }
+    .event-bar { background: #142236; border: 1px solid #28466e; color: #93c5fd; font-size: 12px; padding: 8px 12px; border-radius: 8px; margin-top: 10px; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #262c38; white-space: nowrap; }
     td.wrap { white-space: normal; }
@@ -756,7 +837,7 @@ def dashboard() -> str:
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
       <div>
-        <h2 style="margin:0;">GOLD PERP — SCANNER & SIMULAÇÃO ($65)</h2>
+        <h2 style="margin:0;">GOLD PERP — SCANNER V4 (SCORE 80+ / 3 ENTRADAS)</h2>
         <div id="meta-line" class="muted">Carregando...</div>
       </div>
       <div class="warn">⚠️ PAPER TRADING — Nenhuma ordem real enviada</div>
@@ -767,7 +848,7 @@ def dashboard() -> str:
   <div class="card" id="main-signal">Aguardando leitura...</div>
 
   <div class="card">
-    <h3 style="margin-top:0;">Histórico de Sinais, Investimento e Lucro/Perda</h3>
+    <h3 style="margin-top:0;">Histórico de Sinais, Ordens de Teste e Lucro/Perda</h3>
     <div style="overflow-x:auto;">
       <table>
         <thead>
@@ -780,7 +861,7 @@ def dashboard() -> str:
             <th>Alvo 1</th>
             <th>R/R</th>
             <th>Investido</th>
-            <th>Status</th>
+            <th>Status / Ordem de Teste</th>
             <th>Lucro/Perda</th>
             <th>Banca</th>
             <th>Motivos</th>
@@ -812,15 +893,23 @@ def dashboard() -> str:
           `Ativo: ${st.active_coin || '-'} | Status: ${st.status} | Atualizado: ${st.last_update || '-'}` +
           (st.error ? ` | Erro: ${st.error}` : '');
 
-        const ot = p.open_trade;
+        const openList = (p.open_trades || []).map(t =>
+          `${t.label} @ $${Number(t.entry_price).toFixed(2)} ($${Number(t.allocated_usd).toFixed(2)})`
+        ).join(' | ');
+
         document.getElementById('paper-box').innerHTML = `
           <div class="grid">
             <div><div class="muted">Banca Inicial</div><strong>$${Number(p.initial_bankroll || 65).toFixed(2)}</strong></div>
             <div><div class="muted">Banca Atual</div><strong>$${Number(p.current_bankroll || 65).toFixed(2)}</strong></div>
+            <div><div class="muted">Margem Livre</div><strong>$${Number(p.free_margin || 65).toFixed(2)}</strong></div>
             <div><div class="muted">Lucro/Perda Realizado</div><strong>${fmtPnl(p.realized_pnl || 0)}</strong></div>
             <div><div class="muted">Placar (Win / Loss)</div><strong>${p.wins || 0}W / ${p.losses || 0}L</strong></div>
-            <div><div class="muted">Posição Aberta</div><strong>${ot ? `${ot.direction} ($${Number(ot.allocated_usd).toFixed(2)})` : 'Nenhuma'}</strong></div>
-            <div><div class="muted">PnL Flutuante</div><strong>${ot ? fmtPnl(ot.floating_pnl || 0) : '-'}</strong></div>
+            <div><div class="muted">Vagas (Slots)</div><strong>${p.open_count || 0}/${p.max_slots || 3}</strong></div>
+            <div><div class="muted">PnL Flutuante</div><strong>${fmtPnl(p.floating_pnl || 0)}</strong></div>
+          </div>
+          <div class="event-bar">
+            <strong>Última Ordem de Teste:</strong> ${p.last_event || 'Nenhuma ordem executada ainda'}
+            ${openList ? `<br/><strong>Em andamento:</strong> ${openList}` : ''}
           </div>
         `;
 
@@ -838,8 +927,8 @@ def dashboard() -> str:
             </div>
             <div class="grid" style="margin-bottom:8px;">
               <div><div class="muted">Entrada</div><strong>${s.entry ? '$' + Number(s.entry).toFixed(2) : '-'}</strong></div>
-              <div><div class="muted">Stop</div><strong>${s.stop ? '$' + Number(s.stop).toFixed(2) : '-'}</strong></div>
-              <div><div class="muted">Alvo 1 / Alvo 2</div><strong>${s.target1 ? '$' + Number(s.target1).toFixed(2) + ' / $' + Number(s.target2).toFixed(2) : '-'}</strong></div>
+              <div><div class="muted">Stop (1x)</div><strong>${s.stop ? '$' + Number(s.stop).toFixed(2) : '-'}</strong></div>
+              <div><div class="muted">Alvo 1 (2x) / Alvo 2 (4x)</div><strong>${s.target1 ? '$' + Number(s.target1).toFixed(2) + ' / $' + Number(s.target2).toFixed(2) : '-'}</strong></div>
               <div><div class="muted">Risco/Retorno</div><strong>${s.rr1 ? '1:' + s.rr1 + ' / 1:' + s.rr2 : '-'}</strong></div>
               <div><div class="muted">Alavancagem</div><strong>${s.leverage}</strong></div>
             </div>
