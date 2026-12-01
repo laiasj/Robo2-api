@@ -1,1637 +1,802 @@
-import os
-import csv
+import asyncio
 import json
-import time
-import hashlib
-import threading
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from datetime import datetime, timezone, timedelta
-from statistics import mean, median
+import math
+import os
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
-import requests
-from web3 import Web3
+import httpx
+import numpy as np
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
 
+HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
-# ============================================================
-# ROBÔ 1 — BASE ARBITRAGE SIMULATOR V4 (4 ESTRUTURAS)
-# UNISWAP V3 • AERODROME SLIPSTREAM • PANCAKESWAP V3 • UNISWAP V4
-# SIMULAÇÃO DE EXECUÇÃO — ZERO TRANSAÇÕES REAIS POR PADRÃO
-# ============================================================
-
-# ============================================================
-# TRAVAS ABSOLUTAS
-# ============================================================
-
-EXECUTAR_TX = False
-MODO_REAL = False
-PRIVATE_KEY = ""
-
-SIMULACAO_EXECUCAO = True
-INTERVALO_LOOP_TX_SEG = max(
-    0.5,
-    float(os.getenv("INTERVALO_LOOP_TX_SEG", "2.0")),
-)
-HEARTBEAT_TX_A_CADA_CICLOS = max(
-    1,
-    int(os.getenv("HEARTBEAT_TX_A_CADA_CICLOS", "5")),
-)
-
-assert EXECUTAR_TX is False
-assert MODO_REAL is False
-assert PRIVATE_KEY == ""
-assert SIMULACAO_EXECUCAO is True
-
-
-# ============================================================
-# CONFIGURAÇÃO
-# ============================================================
-
-CHAIN_ID = 8453
-NETWORK = "Base"
-
-RPC_BASE = os.getenv(
-    "RPC_BASE",
-    "https://mainnet.base.org",
-).strip()
-
-TIMEOUT_RPC = float(
-    os.getenv("TIMEOUT_RPC_SEG", "8")
-)
-
-PORT = int(
-    os.getenv("PORT", "10000")
-)
-
-INTERVALO_SCANNER = max(
-    1.0,
-    float(os.getenv("INTERVALO_SCANNER_SEG", "2.0")),
-)
-
-INTERVALO_PRECO_ETH = max(
-    10,
-    int(os.getenv("INTERVALO_PRECO_ETH_SEG", "30")),
-)
-
-
-# ============================================================
-# TAMANHOS TESTADOS
-# ============================================================
-
-TAMANHOS_USDC = [
-    10,
-    25,
-    50,
-    100,
-    250,
-    500,
-    1000,
+SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "60"))
+MIN_SCORE = int(os.getenv("MIN_SCORE", "70"))
+MIN_RR = float(os.getenv("MIN_RR", "2.0"))
+DB_PATH = os.getenv("DB_PATH", "/tmp/gold_scanner.db")
+COIN_CANDIDATES = [
+    c.strip()
+    for c in os.getenv("GOLD_COIN_CANDIDATES", "xyz:GOLD,GOLD").split(",")
+    if c.strip()
 ]
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
+app = FastAPI(title="Gold Perp Scanner V2 (Read-Only)")
 
-# ============================================================
-# FILTROS ECONÔMICOS
-# ============================================================
-
-LUCRO_MINIMO_USD = float(
-    os.getenv("LUCRO_MINIMO_USD", "0.05")
-)
-
-MARGEM_SEGURANCA_USD = float(
-    os.getenv("MARGEM_SEGURANCA_USD", "0.02")
-)
-
-DESCONTO_SLIPPAGE_PCT = min(
-    0.50,
-    max(
-        0.0,
-        float(
-            os.getenv(
-                "DESCONTO_SLIPPAGE_PCT",
-                "0.10",
-            )
-        ),
-    ),
-)
-
-SPREAD_MINIMO_PCT = float(
-    os.getenv(
-        "SPREAD_MINIMO_PCT",
-        "0.05",
-    )
-)
-
-MAX_GAS_UNITS = int(
-    os.getenv(
-        "MAX_GAS_UNITS",
-        "350000",
-    )
-)
-
-
-# ============================================================
-# TEMPO DE OBSERVAÇÃO
-# ============================================================
-
-TIMEOUT_OPORTUNIDADE_MS = int(
-    os.getenv(
-        "TIMEOUT_OPORTUNIDADE_MS",
-        "5000",
-    )
-)
-
-MINIMO_PERSISTENCIA_MS = int(
-    os.getenv(
-        "MINIMO_PERSISTENCIA_MS",
-        "1000",
-    )
-)
-
-MAX_HISTORICO = int(
-    os.getenv(
-        "MAX_HISTORICO",
-        "1000",
-    )
-)
-
-
-# ============================================================
-# ARQUIVOS
-# ============================================================
-
-ARQUIVO_JSONL = os.getenv(
-    "ARQUIVO_JSONL",
-    "base_robo1_v4_oportunidades.jsonl",
-).strip()
-
-ARQUIVO_CSV = os.getenv(
-    "ARQUIVO_CSV",
-    "base_robo1_v4_oportunidades.csv",
-).strip()
-
-ARQUIVO_RESUMO = os.getenv(
-    "ARQUIVO_RESUMO",
-    "base_robo1_v4_resumo.json",
-).strip()
-
-
-# ============================================================
-# ENDEREÇOS BASE MAINNET (CHAIN ID 8453)
-# ============================================================
-
-WETH = Web3.to_checksum_address(
-    "0x4200000000000000000000000000000000000006"
-)
-
-USDC = Web3.to_checksum_address(
-    "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
-)
-
-CBBTC = Web3.to_checksum_address(
-    "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"
-)
-
-ZERO_ADDRESS = Web3.to_checksum_address(
-    "0x0000000000000000000000000000000000000000"
-)
-
-
-# ============================================================
-# 1. UNISWAP V3
-# ============================================================
-
-UNISWAP_V3_FACTORY = Web3.to_checksum_address(
-    "0x33128a8fC17869897dcE68Ed026d694621f6FDfD"
-)
-
-UNISWAP_QUOTER_V2 = Web3.to_checksum_address(
-    "0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a"
-)
-
-UNISWAP_FEES = [100, 500, 3000, 10000]
-
-
-# ============================================================
-# 2. AERODROME SLIPSTREAM (CONCENTRATED LIQUIDITY)
-# ============================================================
-
-SLIPSTREAM_FACTORY = Web3.to_checksum_address(
-    os.getenv(
-        "SLIPSTREAM_FACTORY",
-        "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A",
-    ).strip()
-)
-
-SLIPSTREAM_QUOTER_V2 = Web3.to_checksum_address(
-    os.getenv(
-        "SLIPSTREAM_QUOTER_V2",
-        "0x2956356d9492a1016342eb15ee82b7108e3e7247",
-    ).strip()
-)
-
-SLIPSTREAM_TICK_SPACINGS = [1, 10, 50, 100, 200, 2000]
-
-
-# ============================================================
-# 3. PANCAKESWAP V3
-# ============================================================
-
-PANCAKE_V3_FACTORY = Web3.to_checksum_address(
-    os.getenv(
-        "PANCAKE_V3_FACTORY",
-        "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865",
-    ).strip()
-)
-
-PANCAKE_QUOTER_V2 = Web3.to_checksum_address(
-    os.getenv(
-        "PANCAKE_QUOTER_V2",
-        "0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997",
-    ).strip()
-)
-
-PANCAKE_FEES = [100, 500, 2500, 10000]
-
-
-# ============================================================
-# 4. UNISWAP V4 (POOL MANAGER + QUOTER V4)
-# ============================================================
-
-UNISWAP_V4_POOL_MANAGER = Web3.to_checksum_address(
-    os.getenv(
-        "UNISWAP_V4_POOL_MANAGER",
-        "0x498581fF718922c3f8e6A244956aF099B2652b2b",
-    ).strip()
-)
-
-UNISWAP_V4_QUOTER = Web3.to_checksum_address(
-    os.getenv(
-        "UNISWAP_V4_QUOTER",
-        "0x0d5e0F971ED27FBfF6c2837BF31316121532048D",
-    ).strip()
-)
-
-UNISWAP_V4_CANDIDATOS = [
-    (100, 1, ZERO_ADDRESS),
-    (500, 10, ZERO_ADDRESS),
-    (3000, 60, ZERO_ADDRESS),
-    (10000, 200, ZERO_ADDRESS),
-]
-
-
-# ============================================================
-# ABIs
-# ============================================================
-
-ABI_V3_FACTORY = [
-    {
-        "inputs": [
-            {"internalType": "address", "name": "tokenA", "type": "address"},
-            {"internalType": "address", "name": "tokenB", "type": "address"},
-            {"internalType": "uint24", "name": "fee", "type": "uint24"},
-        ],
-        "name": "getPool",
-        "outputs": [{"internalType": "address", "name": "pool", "type": "address"}],
-        "stateMutability": "view",
-        "type": "function",
-    }
-]
-
-ABI_V3_QUOTER_V2 = [
-    {
-        "inputs": [
-            {
-                "components": [
-                    {"internalType": "address", "name": "tokenIn", "type": "address"},
-                    {"internalType": "address", "name": "tokenOut", "type": "address"},
-                    {"internalType": "uint256", "name": "amountIn", "type": "uint256"},
-                    {"internalType": "uint24", "name": "fee", "type": "uint24"},
-                    {"internalType": "uint160", "name": "sqrtPriceLimitX96", "type": "uint160"},
-                ],
-                "internalType": "struct IQuoterV2.QuoteExactInputSingleParams",
-                "name": "params",
-                "type": "tuple",
-            }
-        ],
-        "name": "quoteExactInputSingle",
-        "outputs": [
-            {"internalType": "uint256", "name": "amountOut", "type": "uint256"},
-            {"internalType": "uint160", "name": "sqrtPriceX96After", "type": "uint160"},
-            {"internalType": "uint32", "name": "initializedTicksCrossed", "type": "uint32"},
-            {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"},
-        ],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    }
-]
-
-ABI_SLIPSTREAM_FACTORY = [
-    {
-        "inputs": [
-            {"internalType": "address", "name": "tokenA", "type": "address"},
-            {"internalType": "address", "name": "tokenB", "type": "address"},
-            {"internalType": "int24", "name": "tickSpacing", "type": "int24"},
-        ],
-        "name": "getPool",
-        "outputs": [{"internalType": "address", "name": "pool", "type": "address"}],
-        "stateMutability": "view",
-        "type": "function",
-    }
-]
-
-ABI_SLIPSTREAM_QUOTER_V2 = [
-    {
-        "inputs": [
-            {
-                "components": [
-                    {"internalType": "address", "name": "tokenIn", "type": "address"},
-                    {"internalType": "address", "name": "tokenOut", "type": "address"},
-                    {"internalType": "uint256", "name": "amountIn", "type": "uint256"},
-                    {"internalType": "int24", "name": "tickSpacing", "type": "int24"},
-                    {"internalType": "uint160", "name": "sqrtPriceLimitX96", "type": "uint160"},
-                ],
-                "internalType": "struct IQuoterV2.QuoteExactInputSingleParams",
-                "name": "params",
-                "type": "tuple",
-            }
-        ],
-        "name": "quoteExactInputSingle",
-        "outputs": [
-            {"internalType": "uint256", "name": "amountOut", "type": "uint256"},
-            {"internalType": "uint160", "name": "sqrtPriceX96After", "type": "uint160"},
-            {"internalType": "uint32", "name": "initializedTicksCrossed", "type": "uint32"},
-            {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"},
-        ],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    }
-]
-
-ABI_V4_QUOTER = [
-    {
-        "inputs": [
-            {
-                "components": [
-                    {
-                        "components": [
-                            {"internalType": "address", "name": "currency0", "type": "address"},
-                            {"internalType": "address", "name": "currency1", "type": "address"},
-                            {"internalType": "uint24", "name": "fee", "type": "uint24"},
-                            {"internalType": "int24", "name": "tickSpacing", "type": "int24"},
-                            {"internalType": "address", "name": "hooks", "type": "address"},
-                        ],
-                        "internalType": "struct PoolKey",
-                        "name": "poolKey",
-                        "type": "tuple",
-                    },
-                    {"internalType": "bool", "name": "zeroForOne", "type": "bool"},
-                    {"internalType": "uint128", "name": "exactAmount", "type": "uint128"},
-                    {"internalType": "bytes", "name": "hookData", "type": "bytes"},
-                ],
-                "internalType": "struct IV4Quoter.QuoteExactSingleParams",
-                "name": "params",
-                "type": "tuple",
-            }
-        ],
-        "name": "quoteExactInputSingle",
-        "outputs": [
-            {"internalType": "uint256", "name": "amountOut", "type": "uint256"},
-            {"internalType": "uint256", "name": "gasEstimate", "type": "uint256"},
-        ],
-        "stateMutability": "nonpayable",
-        "type": "function",
-    }
-]
-
-
-# ============================================================
-# ESTADO
-# ============================================================
-
-FUSO_BRASILIA = timezone(timedelta(hours=-3))
-
-w3 = None
-
-lock_estado = threading.RLock()
-lock_disco = threading.Lock()
-
-cache_eth = {"usd": 0.0, "timestamp": 0.0}
-cache_pools_v3 = {}
-cache_pools_slipstream = {}
-
-tokens = {
-    "USDC": {"address": USDC, "decimals": 6},
-    "WETH": {"address": WETH, "decimals": 18},
-    "cbBTC": {"address": CBBTC, "decimals": 8},
-}
-
-rotas = [
-    {"nome": "USDC-WETH-USDC", "meio": "WETH"},
-    {"nome": "USDC-cbBTC-USDC", "meio": "cbBTC"},
-]
-
-oportunidades_ativas = {}
-historico = []
-fila_transacoes = []
-historico_transacoes = []
-
-painel = {
-    "modo": "ROBÔ 1 • SIMULAÇÃO 4 ESTRUTURAS — ZERO TRANSAÇÕES",
-    "estruturas": [
-        "Uniswap V3",
-        "Aerodrome Slipstream",
-        "PancakeSwap V3",
-        "Uniswap V4",
-    ],
-    "status": "Inicializando...",
-    "rpc": RPC_BASE,
-    "chain_id": CHAIN_ID,
-    "bloco": 0,
-    "ciclo": 0,
-    "eth_usd": 0.0,
-    "ultima_atualizacao": "",
-    "resumo": {
-        "quotes": 0,
-        "oportunidades": 0,
-        "viaveis": 0,
-        "persistentes": 0,
-        "desaparecidas": 0,
-        "lucro_teorico_usd": 0.0,
-        "melhor_lucro_usd": 0.0,
-        "duracao_media_ms": 0,
-        "duracao_mediana_ms": 0,
-        "tx_simuladas": 0,
-    },
-    "ultimas": [],
-    "transacoes": [],
+LATEST_STATE: Dict[str, Any] = {
+    "status": "starting",
+    "last_update": None,
+    "active_coin": None,
+    "error": None,
+    "snapshot": None,
 }
 
 
-# ============================================================
-# CSV
-# ============================================================
-
-CAMPOS_CSV = [
-    "timestamp",
-    "block_number",
-    "opportunity_id",
-    "rota",
-    "capital_usdc",
-    "ativo_intermediario",
-    "meio_token_quantidade",
-    "dex_1",
-    "dex_2",
-    "quote_1_usdc",
-    "quote_final_usdc",
-    "lucro_bruto_usd",
-    "spread_bruto_pct",
-    "gas_units",
-    "gas_usd",
-    "slippage_reserva_usd",
-    "margem_seguranca_usd",
-    "lucro_apos_gas_usd",
-    "lucro_liquido_usd",
-    "executaria_hipoteticamente",
-    "motivo",
-    "primeira_deteccao",
-    "ultima_deteccao",
-    "duracao_ms",
-    "observacoes",
-    "desapareceu",
-]
-
-
-# ============================================================
-# UTILITÁRIOS
-# ============================================================
-
-def agora():
-    return datetime.now(FUSO_BRASILIA)
-
-
-def iso_ms():
-    return agora().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "-03:00"
-
-
-def usd(valor):
-    return round(float(valor), 8)
-
-
-def token_por_unidades(token, unidades):
-    return float(unidades) / (10 ** tokens[token]["decimals"])
-
-
-def unidades_por_token(token, valor):
-    return int(round(float(valor) * (10 ** tokens[token]["decimals"])))
-
-
-def obter_contrato(endereco, abi):
-    return w3.eth.contract(address=endereco, abi=abi)
-
-
-# ============================================================
-# RPC
-# ============================================================
-
-def conectar():
-    global w3
-
-    w3 = Web3(
-        Web3.HTTPProvider(
-            RPC_BASE,
-            request_kwargs={"timeout": TIMEOUT_RPC},
+# ---------------- BANCO DE DADOS (LOG DE TODOS OS SINAIS) ----------------
+def init_db() -> None:
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signal_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_utc TEXT NOT NULL,
+                coin TEXT NOT NULL,
+                price REAL NOT NULL,
+                direction TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                trend_score INTEGER NOT NULL,
+                momentum_score INTEGER NOT NULL,
+                flow_score INTEGER NOT NULL,
+                risk_score INTEGER NOT NULL,
+                entry_price REAL,
+                stop_price REAL,
+                target1_price REAL,
+                target2_price REAL,
+                rr_1 REAL,
+                rr_2 REAL,
+                suggested_leverage TEXT,
+                reasons_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL
+            )
+            """
         )
-    )
-
-    if not w3.is_connected():
-        raise RuntimeError(f"Não conectou no RPC: {RPC_BASE}")
-
-    chain = int(w3.eth.chain_id)
-    if chain != CHAIN_ID:
-        raise RuntimeError(f"Chain ID incorreto: {chain}")
-
-    return w3
+        conn.commit()
 
 
-# ============================================================
-# ETH/USD
-# ============================================================
-
-def obter_eth_usd():
-    agora_ts = time.time()
-
-    if (
-        cache_eth["usd"] > 0
-        and agora_ts - cache_eth["timestamp"] < INTERVALO_PRECO_ETH
-    ):
-        return cache_eth["usd"]
-
-    try:
-        resposta = requests.get(
-            "https://api.coinbase.com/v2/prices/ETH-USD/spot",
-            timeout=5,
+def save_log(record: Dict[str, Any]) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO signal_logs (
+                timestamp_utc, coin, price, direction, decision, score,
+                trend_score, momentum_score, flow_score, risk_score,
+                entry_price, stop_price, target1_price, target2_price,
+                rr_1, rr_2, suggested_leverage, reasons_json, metrics_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record["timestamp_utc"],
+                record["coin"],
+                record["price"],
+                record["direction"],
+                record["decision"],
+                record["score"],
+                record["breakdown"]["trend"],
+                record["breakdown"]["momentum"],
+                record["breakdown"]["flow"],
+                record["breakdown"]["risk"],
+                record.get("entry"),
+                record.get("stop"),
+                record.get("target1"),
+                record.get("target2"),
+                record.get("rr1"),
+                record.get("rr2"),
+                record.get("leverage"),
+                json.dumps(record.get("reasons", []), ensure_ascii=False),
+                json.dumps(record.get("metrics", {}), ensure_ascii=False),
+            ),
         )
-        resposta.raise_for_status()
-        preco = float(resposta.json()["data"]["amount"])
-
-        if preco > 0:
-            cache_eth["usd"] = preco
-            cache_eth["timestamp"] = agora_ts
-
-    except Exception as erro:
-        print(f"⚠️ Falha preço ETH: {erro}", flush=True)
-
-    return cache_eth["usd"]
+        conn.commit()
 
 
-# ============================================================
-# 1 & 3. QUOTES V3 (UNISWAP V3 E PANCAKESWAP V3)
-# ============================================================
+def fetch_recent_logs(limit: int = 80, only_alerts: bool = False) -> List[Dict[str, Any]]:
+    query = "SELECT * FROM signal_logs"
+    params: Tuple[Any, ...] = ()
+    if only_alerts:
+        query += " WHERE decision = ?"
+        params = ("ALERTA",)
+    query += " ORDER BY id DESC LIMIT ?"
+    params = params + (limit,)
 
-def obter_pool_v3(estrutura, factory_addr, token_a, token_b, fee):
-    chave = (estrutura, token_a, token_b, int(fee))
-    if chave in cache_pools_v3:
-        return cache_pools_v3[chave]
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(query, params).fetchall()
 
-    factory = obter_contrato(factory_addr, ABI_V3_FACTORY)
-    try:
-        pool = factory.functions.getPool(
-            tokens[token_a]["address"],
-            tokens[token_b]["address"],
-            int(fee),
-        ).call()
-        pool = Web3.to_checksum_address(pool)
-        resultado = None if pool == ZERO_ADDRESS else pool
-        cache_pools_v3[chave] = resultado
-        return resultado
-    except Exception:
-        cache_pools_v3[chave] = None
-        return None
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["reasons"] = json.loads(item.pop("reasons_json"))
+        item["metrics"] = json.loads(item.pop("metrics_json"))
+        out.append(item)
+    return out
 
 
-def quote_v3_generico(
-    estrutura,
-    factory_addr,
-    quoter_addr,
-    fees,
-    token_in,
-    token_out,
-    amount_in,
-):
-    quoter = obter_contrato(quoter_addr, ABI_V3_QUOTER_V2)
-    melhores = []
+# ---------------- INDICADORES TÉCNICOS ----------------
+def ema(values: np.ndarray, period: int) -> np.ndarray:
+    if len(values) < period:
+        return np.full(len(values), np.nan)
+    alpha = 2.0 / (period + 1.0)
+    result = np.empty(len(values), dtype=float)
+    result[:period] = np.nan
+    result[period - 1] = float(np.mean(values[:period]))
+    for i in range(period, len(values)):
+        result[i] = alpha * float(values[i]) + (1.0 - alpha) * result[i - 1]
+    return result
 
-    for fee in fees:
-        pool = obter_pool_v3(estrutura, factory_addr, token_in, token_out, fee)
-        if not pool:
-            continue
+
+def rsi(values: np.ndarray, period: int = 14) -> float:
+    if len(values) <= period:
+        return 50.0
+    deltas = np.diff(values)
+    gains = np.where(deltas > 0, deltas, 0.0)
+    losses = np.where(deltas < 0, -deltas, 0.0)
+
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+
+    for i in range(period, len(deltas)):
+        avg_gain = (avg_gain * (period - 1) + float(gains[i])) / period
+        avg_loss = (avg_loss * (period - 1) + float(losses[i])) / period
+
+    if avg_loss == 0.0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
+def atr(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray, period: int = 14) -> float:
+    if len(closes) < period + 1:
+        return float(np.mean(highs - lows)) if len(highs) else 1.0
+    prev_close = closes[:-1]
+    tr = np.maximum(
+        highs[1:] - lows[1:],
+        np.maximum(np.abs(highs[1:] - prev_close), np.abs(lows[1:] - prev_close)),
+    )
+    return float(np.mean(tr[-period:]))
+
+
+def market_structure(highs: np.ndarray, lows: np.ndarray, closes: np.ndarray) -> Tuple[str, bool]:
+    """Retorna (descricao_estrutura, houve_rompimento_recente)."""
+    if len(closes) < 12:
+        return "INDEFINIDA", False
+    h1, h2 = float(np.max(highs[-10:-5])), float(np.max(highs[-5:]))
+    l1, l2 = float(np.min(lows[-10:-5])), float(np.min(lows[-5:]))
+    last_close = float(closes[-1])
+    prev_high = float(np.max(highs[-6:-1]))
+    prev_low = float(np.min(lows[-6:-1]))
+
+    breakout = last_close > prev_high or last_close < prev_low
+    if h2 > h1 and l2 > l1:
+        return "HIGHER HIGH / HIGHER LOW", breakout
+    if h2 < h1 and l2 < l1:
+        return "LOWER HIGH / LOWER LOW", breakout
+    return "CONSOLIDACAO / MISTA", breakout
+
+
+def parse_candles(raw: List[Dict[str, Any]]) -> Dict[str, np.ndarray]:
+    if not raw:
+        return {
+            "open": np.array([]),
+            "high": np.array([]),
+            "low": np.array([]),
+            "close": np.array([]),
+            "volume": np.array([]),
+        }
+    return {
+        "open": np.array([float(c["o"]) for c in raw], dtype=float),
+        "high": np.array([float(c["h"]) for c in raw], dtype=float),
+        "low": np.array([float(c["l"]) for c in raw], dtype=float),
+        "close": np.array([float(c["c"]) for c in raw], dtype=float),
+        "volume": np.array([float(c["v"]) for c in raw], dtype=float),
+    }
+
+
+# ---------------- COLETA HYPERLIQUID PUBLIC INFO ----------------
+async def hl_post(client: httpx.AsyncClient, payload: Dict[str, Any]) -> Any:
+    resp = await client.post(HL_INFO_URL, json=payload, timeout=15.0)
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def resolve_gold_coin(client: httpx.AsyncClient) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Testa candidatos (ex: xyz:GOLD, GOLD) e retorna o identificador ativo e contexto de perp."""
+    for candidate in COIN_CANDIDATES:
+        dex_name = candidate.split(":", 1)[0] if ":" in candidate else ""
+        meta_payload: Dict[str, Any] = {"type": "metaAndAssetCtxs"}
+        if dex_name:
+            meta_payload["dex"] = dex_name
 
         try:
-            params = (
-                tokens[token_in]["address"],
-                tokens[token_out]["address"],
-                int(amount_in),
-                int(fee),
-                0,
-            )
-            resultado = quoter.functions.quoteExactInputSingle(params).call()
-            amount_out = int(resultado[0])
-            gas_estimate = int(resultado[3])
-
-            if amount_out <= 0:
-                continue
-
-            melhores.append({
-                "dex": estrutura,
-                "fee": int(fee),
-                "pool": pool,
-                "amount_out": amount_out,
-                "gas_quote": gas_estimate if gas_estimate > 0 else 110000,
-            })
+            meta_res = await hl_post(client, meta_payload)
         except Exception:
-            continue
+            meta_res = None
 
-    if not melhores:
-        return None
+        ctx_match = None
+        if isinstance(meta_res, list) and len(meta_res) >= 2:
+            universe = meta_res[0].get("universe", [])
+            ctxs = meta_res[1]
+            for idx, asset in enumerate(universe):
+                name = asset.get("name", "")
+                full_name = f"{dex_name}:{name}" if dex_name and not name.startswith(f"{dex_name}:") else name
+                if name == candidate or full_name == candidate or name.upper().endswith("GOLD"):
+                    if idx < len(ctxs):
+                        ctx_match = ctxs[idx]
+                        break
 
-    return max(melhores, key=lambda item: item["amount_out"])
+        book_res = await hl_post(client, {"type": "l2Book", "coin": candidate})
+        levels = book_res.get("levels", []) if isinstance(book_res, dict) else []
+        bids = levels[0] if len(levels) > 0 else []
+        asks = levels[1] if len(levels) > 1 else []
+        if bids or asks or ctx_match is not None:
+            return candidate, ctx_match
+
+    raise RuntimeError(f"Nenhum identificador de Gold encontrado em {COIN_CANDIDATES}")
 
 
-def quote_uniswap_v3(token_in, token_out, amount_in):
-    return quote_v3_generico(
-        "UniswapV3",
-        UNISWAP_V3_FACTORY,
-        UNISWAP_QUOTER_V2,
-        UNISWAP_FEES,
-        token_in,
-        token_out,
-        amount_in,
+async def fetch_candles(client: httpx.AsyncClient, coin: str, interval: str, lookback_hours: int) -> Dict[str, np.ndarray]:
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start_ms = now_ms - lookback_hours * 3600 * 1000
+    data = await hl_post(
+        client,
+        {
+            "type": "candleSnapshot",
+            "req": {
+                "coin": coin,
+                "interval": interval,
+                "startTime": start_ms,
+                "endTime": now_ms,
+            },
+        },
     )
+    return parse_candles(data if isinstance(data, list) else [])
 
 
-def quote_pancake_v3(token_in, token_out, amount_in):
-    return quote_v3_generico(
-        "PancakeSwapV3",
-        PANCAKE_V3_FACTORY,
-        PANCAKE_QUOTER_V2,
-        PANCAKE_FEES,
-        token_in,
-        token_out,
-        amount_in,
+# ---------------- MOTOR DE AVALIAÇÃO (SCORE 0–100) ----------------
+def evaluate_gold_setup(
+    coin: str,
+    c1h: Dict[str, np.ndarray],
+    c15m: Dict[str, np.ndarray],
+    book: Dict[str, Any],
+    asset_ctx: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    levels = book.get("levels", []) if isinstance(book, dict) else []
+    bids = levels[0][:20] if len(levels) > 0 else []
+    asks = levels[1][:20] if len(levels) > 1 else []
+
+    best_bid = float(bids[0]["px"]) if bids else float(c15m["close"][-1])
+    best_ask = float(asks[0]["px"]) if asks else float(c15m["close"][-1])
+    mid_price = (best_bid + best_ask) / 2.0 if (bids and asks) else float(c15m["close"][-1])
+    price = round(mid_price, 2)
+
+    spread_abs = max(0.0, best_ask - best_bid)
+    spread_pct = (spread_abs / price * 100.0) if price > 0 else 0.0
+
+    # Book dinâmico: 5 primeiros níveis + profundidade até 20 níveis
+    bid_top5 = sum(float(x["px"]) * float(x["sz"]) for x in bids[:5])
+    ask_top5 = sum(float(x["px"]) * float(x["sz"]) for x in asks[:5])
+    tot_top5 = bid_top5 + ask_top5
+    imbalance_top5_pct = ((bid_top5 - ask_top5) / tot_top5 * 100.0) if tot_top5 > 0 else 0.0
+
+    bid_l20 = sum(float(x["px"]) * float(x["sz"]) for x in bids)
+    ask_l20 = sum(float(x["px"]) * float(x["sz"]) for x in asks)
+    tot_l20 = bid_l20 + ask_l20
+    imbalance_l20_pct = ((bid_l20 - ask_l20) / tot_l20 * 100.0) if tot_l20 > 0 else 0.0
+
+    funding_rate = float(asset_ctx.get("funding", 0.0)) if isinstance(asset_ctx, dict) else 0.0
+    funding_pct = funding_rate * 100.0
+    open_interest = float(asset_ctx.get("openInterest", 0.0)) if isinstance(asset_ctx, dict) else 0.0
+
+    # 1. TENDÊNCIA (35 pts): 1H (EMA 21/50/200) + 15M (EMA 9/21/50) + estrutura
+    close_1h = c1h["close"]
+    ema21_1h = ema(close_1h, 21)[-1]
+    ema50_1h = ema(close_1h, 50)[-1]
+    ema200_1h = ema(close_1h, 200)[-1]
+
+    bull_1h = (
+        not math.isnan(ema21_1h)
+        and not math.isnan(ema50_1h)
+        and price > ema21_1h
+        and ema21_1h >= ema50_1h
+        and (math.isnan(ema200_1h) or price >= ema200_1h * 0.995)
     )
+    bear_1h = (
+        not math.isnan(ema21_1h)
+        and not math.isnan(ema50_1h)
+        and price < ema21_1h
+        and ema21_1h <= ema50_1h
+        and (math.isnan(ema200_1h) or price <= ema200_1h * 1.005)
+    )
+    bias_1h = "BULLISH" if bull_1h else ("BEARISH" if bear_1h else "NEUTRO")
 
+    close_15m = c15m["close"]
+    open_15m = c15m["open"]
+    high_15m = c15m["high"]
+    low_15m = c15m["low"]
+    vol_15m = c15m["volume"]
 
-# ============================================================
-# 2. QUOTE AERODROME SLIPSTREAM
-# ============================================================
+    ema9_15m = ema(close_15m, 9)[-1]
+    ema21_15m = ema(close_15m, 21)[-1]
+    ema50_15m = ema(close_15m, 50)[-1]
 
-def obter_pool_slipstream(token_a, token_b, tick_spacing):
-    chave = (token_a, token_b, int(tick_spacing))
-    if chave in cache_pools_slipstream:
-        return cache_pools_slipstream[chave]
+    bull_15m = (
+        not math.isnan(ema9_15m)
+        and not math.isnan(ema21_15m)
+        and price > ema9_15m
+        and ema9_15m >= ema21_15m
+        and (math.isnan(ema50_15m) or ema21_15m >= ema50_15m * 0.998)
+    )
+    bear_15m = (
+        not math.isnan(ema9_15m)
+        and not math.isnan(ema21_15m)
+        and price < ema9_15m
+        and ema9_15m <= ema21_15m
+        and (math.isnan(ema50_15m) or ema21_15m <= ema50_15m * 1.002)
+    )
+    bias_15m = "BULLISH" if bull_15m else ("BEARISH" if bear_15m else "NEUTRO")
 
-    factory = obter_contrato(SLIPSTREAM_FACTORY, ABI_SLIPSTREAM_FACTORY)
-    try:
-        pool = factory.functions.getPool(
-            tokens[token_a]["address"],
-            tokens[token_b]["address"],
-            int(tick_spacing),
-        ).call()
-        pool = Web3.to_checksum_address(pool)
-        resultado = None if pool == ZERO_ADDRESS else pool
-        cache_pools_slipstream[chave] = resultado
-        return resultado
-    except Exception:
-        cache_pools_slipstream[chave] = None
-        return None
+    struct_1h, _ = market_structure(c1h["high"], c1h["low"], close_1h)
+    struct_15m, breakout_15m = market_structure(high_15m, low_15m, close_15m)
 
+    # Direção candidata
+    bull_votes = int(bull_1h) + int(bull_15m) + int("HIGHER HIGH" in struct_1h) + int("HIGHER HIGH" in struct_15m) + int(imbalance_top5_pct > 5)
+    bear_votes = int(bear_1h) + int(bear_15m) + int("LOWER HIGH" in struct_1h) + int("LOWER HIGH" in struct_15m) + int(imbalance_top5_pct < -5)
 
-def quote_aerodrome_slipstream(token_in, token_out, amount_in):
-    quoter = obter_contrato(SLIPSTREAM_QUOTER_V2, ABI_SLIPSTREAM_QUOTER_V2)
-    melhores = []
-
-    for tick_spacing in SLIPSTREAM_TICK_SPACINGS:
-        pool = obter_pool_slipstream(token_in, token_out, tick_spacing)
-        if not pool:
-            continue
-
-        try:
-            params = (
-                tokens[token_in]["address"],
-                tokens[token_out]["address"],
-                int(amount_in),
-                int(tick_spacing),
-                0,
-            )
-            resultado = quoter.functions.quoteExactInputSingle(params).call()
-            amount_out = int(resultado[0])
-            gas_estimate = int(resultado[3])
-
-            if amount_out <= 0:
-                continue
-
-            melhores.append({
-                "dex": "Aerodrome-Slipstream",
-                "tick_spacing": int(tick_spacing),
-                "pool": pool,
-                "amount_out": amount_out,
-                "gas_quote": gas_estimate if gas_estimate > 0 else 105000,
-            })
-        except Exception:
-            continue
-
-    if not melhores:
-        return None
-
-    return max(melhores, key=lambda item: item["amount_out"])
-
-
-# ============================================================
-# 4. QUOTE UNISWAP V4
-# ============================================================
-
-def quote_uniswap_v4(token_in, token_out, amount_in):
-    if int(amount_in) <= 0 or int(amount_in) > (2**128 - 1):
-        return None
-
-    addr_in = tokens[token_in]["address"]
-    addr_out = tokens[token_out]["address"]
-
-    if addr_in.lower() < addr_out.lower():
-        currency0, currency1 = addr_in, addr_out
-        zero_for_one = True
+    if bull_votes > bear_votes and bull_votes >= 2:
+        direction = "LONG"
+    elif bear_votes > bull_votes and bear_votes >= 2:
+        direction = "SHORT"
     else:
-        currency0, currency1 = addr_out, addr_in
-        zero_for_one = False
+        direction = "NEUTRO"
 
-    quoter = obter_contrato(UNISWAP_V4_QUOTER, ABI_V4_QUOTER)
-    melhores = []
+    # Pontuação Tendência (0..35)
+    trend_score = 0
+    reasons: List[str] = []
+    if direction == "LONG":
+        if bias_1h == "BULLISH":
+            trend_score += 14
+            reasons.append("1H alinhado em alta (EMAs 21/50/200)")
+        if bias_15m == "BULLISH":
+            trend_score += 11
+            reasons.append("15M em alta (EMAs 9/21/50)")
+        if "HIGHER HIGH" in struct_15m or "HIGHER HIGH" in struct_1h:
+            trend_score += 6
+            reasons.append(f"Estrutura {struct_15m}")
+        if breakout_15m:
+            trend_score += 4
+            reasons.append("Rompimento de estrutura recente no 15M")
+    elif direction == "SHORT":
+        if bias_1h == "BEARISH":
+            trend_score += 14
+            reasons.append("1H alinhado em baixa (EMAs 21/50/200)")
+        if bias_15m == "BEARISH":
+            trend_score += 11
+            reasons.append("15M em baixa (EMAs 9/21/50)")
+        if "LOWER HIGH" in struct_15m or "LOWER HIGH" in struct_1h:
+            trend_score += 6
+            reasons.append(f"Estrutura {struct_15m}")
+        if breakout_15m:
+            trend_score += 4
+            reasons.append("Rompimento de estrutura recente no 15M")
+    trend_score = min(35, trend_score)
 
-    for fee, tick_spacing, hooks in UNISWAP_V4_CANDIDATOS:
-        try:
-            pool_key = (
-                currency0,
-                currency1,
-                int(fee),
-                int(tick_spacing),
-                hooks,
-            )
-            params = (
-                pool_key,
-                bool(zero_for_one),
-                int(amount_in),
-                b"",
-            )
-            resultado = quoter.functions.quoteExactInputSingle(params).call()
-            amount_out = int(resultado[0])
-            gas_estimate = int(resultado[1])
+    # 2. MOMENTUM (25 pts): RSI 15m, RSI 1h, volume vs média, confirmação candle
+    rsi_1h = rsi(close_1h, 14)
+    rsi_15m = rsi(close_15m, 14)
+    vol_avg = float(np.mean(vol_15m[-21:-1])) if len(vol_15m) > 21 else float(np.mean(vol_15m))
+    vol_curr = float(vol_15m[-1]) if len(vol_15m) > 0 else 0.0
+    vol_ratio = round(vol_curr / vol_avg, 2) if vol_avg > 0 else 1.0
 
-            if amount_out <= 0:
-                continue
+    last_green = bool(close_15m[-1] > open_15m[-1]) if len(close_15m) > 0 else False
+    last_red = bool(close_15m[-1] < open_15m[-1]) if len(close_15m) > 0 else False
 
-            melhores.append({
-                "dex": "UniswapV4",
-                "fee": int(fee),
-                "tick_spacing": int(tick_spacing),
-                "hooks": hooks,
-                "amount_out": amount_out,
-                "gas_quote": gas_estimate if gas_estimate > 0 else 95000,
-            })
-        except Exception:
-            continue
+    momentum_score = 0
+    if direction == "LONG":
+        if 45.0 <= rsi_15m <= 68.0:
+            momentum_score += 8
+            reasons.append(f"RSI 15M saudável ({rsi_15m})")
+        elif rsi_15m > 75.0:
+            reasons.append(f"RSI 15M esticado ({rsi_15m})")
+        if 45.0 <= rsi_1h <= 70.0:
+            momentum_score += 6
+        if vol_ratio >= 1.2:
+            momentum_score += 6
+            reasons.append(f"Volume 15M {vol_ratio}x acima da média")
+        elif vol_ratio >= 0.9:
+            momentum_score += 3
+        if last_green:
+            momentum_score += 5
+            reasons.append("Candle 15M comprador")
+    elif direction == "SHORT":
+        if 32.0 <= rsi_15m <= 55.0:
+            momentum_score += 8
+            reasons.append(f"RSI 15M saudável para queda ({rsi_15m})")
+        elif rsi_15m < 25.0:
+            reasons.append(f"RSI 15M sobrevendido ({rsi_15m})")
+        if 30.0 <= rsi_1h <= 55.0:
+            momentum_score += 6
+        if vol_ratio >= 1.2:
+            momentum_score += 6
+            reasons.append(f"Volume 15M {vol_ratio}x acima da média")
+        elif vol_ratio >= 0.9:
+            momentum_score += 3
+        if last_red:
+            momentum_score += 5
+            reasons.append("Candle 15M vendedor")
+    momentum_score = min(25, momentum_score)
 
-    if not melhores:
-        return None
+    # 3. FLUXO (20 pts): L2 book top 5, spread, funding, OI
+    flow_score = 0
+    if spread_pct <= 0.02:
+        flow_score += 5
+    elif spread_pct <= 0.05:
+        flow_score += 2
 
-    return max(melhores, key=lambda item: item["amount_out"])
+    if direction == "LONG":
+        if imbalance_top5_pct >= 10.0:
+            flow_score += 8
+            reasons.append(f"Book top-5 comprador (+{imbalance_top5_pct:.1f}%)")
+        elif imbalance_top5_pct > 0.0:
+            flow_score += 4
+        if funding_pct <= 0.01:
+            flow_score += 7
+    elif direction == "SHORT":
+        if imbalance_top5_pct <= -10.0:
+            flow_score += 8
+            reasons.append(f"Book top-5 vendedor ({imbalance_top5_pct:.1f}%)")
+        elif imbalance_top5_pct < 0.0:
+            flow_score += 4
+        if funding_pct >= -0.01:
+            flow_score += 7
+    flow_score = min(20, flow_score)
 
+    # 4. RISCO (20 pts): ATR 15m, suporte/resistência, stop técnico, alvos, R/R >= 2
+    atr_15m = max(atr(high_15m, low_15m, close_15m, 14), price * 0.001)
+    recent_low = float(np.min(low_15m[-16:])) if len(low_15m) >= 16 else float(np.min(low_15m))
+    recent_high = float(np.max(high_15m[-16:])) if len(high_15m) >= 16 else float(np.max(high_15m))
 
-# ============================================================
-# MELHORES QUOTES NAS 4 ESTRUTURAS
-# ============================================================
+    entry = price
+    stop: Optional[float] = None
+    target1: Optional[float] = None
+    target2: Optional[float] = None
+    rr1: Optional[float] = None
+    rr2: Optional[float] = None
+    risk_score = 0
 
-def melhores_quotes(token_in, token_out, amount_in):
-    candidatos = []
+    if direction == "LONG":
+        raw_stop = min(entry - 1.5 * atr_15m, recent_low - 0.25 * atr_15m)
+        if raw_stop >= entry:
+            raw_stop = entry - 1.5 * atr_15m
+        risk_dist = max(entry - raw_stop, price * 0.0005)
+        stop = round(raw_stop, 2)
+        target1 = round(entry + MIN_RR * risk_dist, 2)
+        target2 = round(entry + (MIN_RR * 2.0) * risk_dist, 2)
+        rr1 = round((target1 - entry) / risk_dist, 2)
+        rr2 = round((target2 - entry) / risk_dist, 2)
 
-    for fn in (
-        quote_uniswap_v3,
-        quote_aerodrome_slipstream,
-        quote_pancake_v3,
-        quote_uniswap_v4,
-    ):
-        cotacao = fn(token_in, token_out, amount_in)
-        if cotacao:
-            candidatos.append(cotacao)
+        # Verifica resistência próxima antes do Alvo 1
+        clear_path = recent_high <= target1 or (recent_high - entry) >= (target1 - entry) * 0.9
+        if rr1 >= MIN_RR:
+            risk_score += 12
+        if clear_path:
+            risk_score += 5
+        if spread_pct <= 0.02:
+            risk_score += 3
+    elif direction == "SHORT":
+        raw_stop = max(entry + 1.5 * atr_15m, recent_high + 0.25 * atr_15m)
+        if raw_stop <= entry:
+            raw_stop = entry + 1.5 * atr_15m
+        risk_dist = max(raw_stop - entry, price * 0.0005)
+        stop = round(raw_stop, 2)
+        target1 = round(entry - MIN_RR * risk_dist, 2)
+        target2 = round(entry - (MIN_RR * 2.0) * risk_dist, 2)
+        rr1 = round((entry - target1) / risk_dist, 2)
+        rr2 = round((entry - target2) / risk_dist, 2)
 
-    return candidatos
+        clear_path = recent_low >= target1 or (entry - recent_low) >= (entry - target1) * 0.9
+        if rr1 >= MIN_RR:
+            risk_score += 12
+        if clear_path:
+            risk_score += 5
+        if spread_pct <= 0.02:
+            risk_score += 3
 
+    risk_score = min(20, risk_score)
+    total_score = int(trend_score + momentum_score + flow_score + risk_score)
 
-# ============================================================
-# CÁLCULO ECONÔMICO
-# ============================================================
+    rr_ok = (rr1 is not None) and (rr1 >= MIN_RR)
+    score_ok = (total_score >= MIN_SCORE) and (direction in ("LONG", "SHORT"))
 
-def calcular_simulacao(
-    token_meio,
-    capital_usdc,
-    primeira,
-    segunda,
-    eth_usd,
-    gas_price_wei,
-):
-    amount_meio_units = int(primeira["amount_out"])
-    final_usdc_units = int(segunda["amount_out"])
-
-    meio_qtd = token_por_unidades(token_meio, amount_meio_units)
-    final_usdc = token_por_unidades("USDC", final_usdc_units)
-
-    lucro_bruto = final_usdc - float(capital_usdc)
-
-    spread_bruto_pct = (
-        lucro_bruto / max(float(capital_usdc), 0.000001)
-    ) * 100.0
-
-    gas_units = (
-        int(primeira.get("gas_quote", 100000))
-        + int(segunda.get("gas_quote", 100000))
-    )
-
-    gas_eth = (gas_units * int(gas_price_wei)) / 1e18
-    gas_usd = gas_eth * float(eth_usd)
-
-    slippage_reserva = max(lucro_bruto, 0.0) * DESCONTO_SLIPPAGE_PCT
-
-    lucro_apos_gas = lucro_bruto - gas_usd
-    lucro_liquido = (
-        lucro_apos_gas
-        - slippage_reserva
-        - MARGEM_SEGURANCA_USD
-    )
-
-    minimo = LUCRO_MINIMO_USD
-
-    if lucro_bruto <= 0:
-        executaria = "NÃO"
-        motivo = "SEM_LUCRO_BRUTO"
-    elif spread_bruto_pct < SPREAD_MINIMO_PCT:
-        executaria = "NÃO"
-        motivo = "SPREAD_ABAIXO_DO_MINIMO"
-    elif gas_units > MAX_GAS_UNITS:
-        executaria = "NÃO"
-        motivo = "GAS_ACIMA_DO_LIMITE"
-    elif lucro_apos_gas <= 0:
-        executaria = "NÃO"
-        motivo = "GAS_CONSUME_O_LUCRO"
-    elif lucro_liquido < minimo:
-        executaria = "NÃO"
-        motivo = "LUCRO_LIQUIDO_INSUFICIENTE"
+    if score_ok and rr_ok:
+        decision = "ALERTA"
     else:
-        executaria = "SIM"
-        motivo = "VIAVEL_NA_SIMULACAO"
+        decision = "IGNORA"
+        if direction not in ("LONG", "SHORT"):
+            reasons.append("Sem direção clara (NEUTRO)")
+        if total_score < MIN_SCORE:
+            reasons.append(f"Score {total_score} abaixo do mínimo ({MIN_SCORE})")
+        if not rr_ok:
+            reasons.append(f"R/R abaixo de 1:{MIN_RR:.1f}")
+
+    leverage = "1x–2x (Isolada)" if total_score >= 85 else ("1x (Isolada)" if total_score >= 70 else "N/A")
 
     return {
-        "quote_1_usdc": usd(capital_usdc),
-        "quote_final_usdc": usd(final_usdc),
-        "meio_token_quantidade": round(meio_qtd, 8),
-        "lucro_bruto_usd": usd(lucro_bruto),
-        "spread_bruto_pct": usd(spread_bruto_pct),
-        "gas_units": gas_units,
-        "gas_usd": usd(gas_usd),
-        "slippage_reserva_usd": usd(slippage_reserva),
-        "lucro_apos_gas_usd": usd(lucro_apos_gas),
-        "lucro_liquido_usd": usd(lucro_liquido),
-        "executaria": executaria,
-        "motivo": motivo,
+        "timestamp_utc": now_iso,
+        "coin": coin,
+        "price": price,
+        "direction": direction,
+        "decision": decision,
+        "score": total_score,
+        "breakdown": {
+            "trend": trend_score,
+            "momentum": momentum_score,
+            "flow": flow_score,
+            "risk": risk_score,
+        },
+        "entry": entry if direction in ("LONG", "SHORT") else None,
+        "stop": stop,
+        "target1": target1,
+        "target2": target2,
+        "rr1": rr1,
+        "rr2": rr2,
+        "leverage": leverage,
+        "mode": "SOMENTE SINAL — Nenhuma ordem enviada",
+        "reasons": reasons,
+        "metrics": {
+            "bias_1h": bias_1h,
+            "bias_15m": bias_15m,
+            "struct_1h": struct_1h,
+            "struct_15m": struct_15m,
+            "rsi_1h": rsi_1h,
+            "rsi_15m": rsi_15m,
+            "vol_ratio_15m": vol_ratio,
+            "imbalance_top5_pct": round(imbalance_top5_pct, 2),
+            "imbalance_l20_pct": round(imbalance_l20_pct, 2),
+            "spread_pct": round(spread_pct, 4),
+            "funding_pct": round(funding_pct, 6),
+            "open_interest": round(open_interest, 2),
+            "atr_15m": round(atr_15m, 2),
+            "support_15m": round(recent_low, 2),
+            "resistance_15m": round(recent_high, 2),
+        },
     }
 
 
-# ============================================================
-# ID
-# ============================================================
+async def send_telegram_if_configured(snap: Dict[str, Any]) -> None:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    if snap.get("decision") != "ALERTA":
+        return
 
-def opportunity_id(rota, capital, dex1, dex2):
-    base = f"{CHAIN_ID}|{rota}|{capital}|{dex1}|{dex2}"
-    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:16]
-
-
-# ============================================================
-# PERSISTÊNCIA
-# ============================================================
-
-def salvar_registro(registro):
-    with lock_disco:
-        with open(ARQUIVO_JSONL, "a", encoding="utf-8") as arquivo:
-            arquivo.write(json.dumps(registro, ensure_ascii=False) + "\n")
-
-        precisa_header = (
-            not os.path.exists(ARQUIVO_CSV)
-            or os.path.getsize(ARQUIVO_CSV) == 0
-        )
-
-        with open(ARQUIVO_CSV, "a", newline="", encoding="utf-8") as arquivo:
-            writer = csv.DictWriter(arquivo, fieldnames=CAMPOS_CSV)
-            if precisa_header:
-                writer.writeheader()
-            writer.writerow({
-                campo: registro.get(campo, "")
-                for campo in CAMPOS_CSV
-            })
-
-
-def salvar_resumo():
-    with lock_disco:
-        with open(ARQUIVO_RESUMO, "w", encoding="utf-8") as arquivo:
-            json.dump(
-                painel["resumo"],
-                arquivo,
-                ensure_ascii=False,
-                indent=2,
-            )
-
-
-# ============================================================
-# FECHAR OPORTUNIDADE
-# ============================================================
-
-def fechar_oportunidade(chave, agora_ts, bloco, desapareceu):
-    item = oportunidades_ativas.pop(chave, None)
-    if not item:
-        return None
-
-    duracao_ms = max(1, int((agora_ts - item["inicio_ts"]) * 1000))
-
-    registro = dict(item["registro"])
-    registro["ultima_deteccao"] = (
-        datetime.fromtimestamp(agora_ts, tz=FUSO_BRASILIA)
-        .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
-        + "-03:00"
+    icon = "🟢" if snap["direction"] == "LONG" else "🔴"
+    text = (
+        f"══════════════════════════════\n"
+        f"GOLD PERP ({snap['coin']}) — SCANNER V2\n"
+        f"══════════════════════════════\n"
+        f"{icon} {snap['direction']} | Score: {snap['score']}/100\n"
+        f"Preço: ${snap['price']:.2f}\n"
+        f"Entrada: ${snap['entry']:.2f}\n"
+        f"Stop: ${snap['stop']:.2f}\n"
+        f"Alvo 1: ${snap['target1']:.2f} (1:{snap['rr1']})\n"
+        f"Alvo 2: ${snap['target2']:.2f} (1:{snap['rr2']})\n"
+        f"Alavancagem sugerida: {snap['leverage']}\n"
+        f"Motivos: {', '.join(snap['reasons'][:4])}\n"
+        f"⚠️ SOMENTE SINAL — Nenhuma ordem enviada."
     )
-    registro["duracao_ms"] = duracao_ms
-    registro["desapareceu"] = desapareceu
-
-    if duracao_ms >= MINIMO_PERSISTENCIA_MS:
-        registro["observacoes"] = "OPORTUNIDADE_PERSISTENTE"
-    else:
-        registro["observacoes"] = "OPORTUNIDADE_CURTA"
-
-    salvar_registro(registro)
-
-    with lock_estado:
-        historico.insert(0, registro)
-        del historico[MAX_HISTORICO:]
-
-    atualizar_painel_historico()
-
-    return registro
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        async with httpx.AsyncClient() as client:
+            await client.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=10.0)
+    except Exception:
+        pass
 
 
-# ============================================================
-# LIMPEZA EM MEMÓRIA
-# ============================================================
-
-def limpar_memoria():
-    with lock_estado:
-        oportunidades_ativas.clear()
-        historico.clear()
-        fila_transacoes.clear()
-        historico_transacoes.clear()
-        painel["resumo"] = {
-            "quotes": 0,
-            "oportunidades": 0,
-            "viaveis": 0,
-            "persistentes": 0,
-            "desaparecidas": 0,
-            "lucro_teorico_usd": 0.0,
-            "melhor_lucro_usd": 0.0,
-            "duracao_media_ms": 0,
-            "duracao_mediana_ms": 0,
-            "tx_simuladas": 0,
-        }
-        painel["ultimas"] = []
-        painel["transacoes"] = []
-    print("🧹 Memória limpa com sucesso (oportunidades, histórico e transações zerados).", flush=True)
-
-
-# ============================================================
-# PAINEL
-# ============================================================
-
-def atualizar_painel_historico():
-    with lock_estado:
-        executaveis = [
-            item
-            for item in historico
-            if item.get("executaria_hipoteticamente") == "SIM"
-        ]
-
-        persistentes = [
-            item
-            for item in historico
-            if int(item.get("duracao_ms", 0)) >= MINIMO_PERSISTENCIA_MS
-        ]
-
-        lucros = [
-            float(item.get("lucro_liquido_usd", 0))
-            for item in executaveis
-        ]
-
-        duracoes = [
-            int(item.get("duracao_ms", 0))
-            for item in historico
-            if item.get("duracao_ms", 0)
-        ]
-
-        painel["resumo"] = {
-            "quotes": painel["resumo"].get("quotes", 0),
-            "oportunidades": len(historico),
-            "viaveis": len(executaveis),
-            "persistentes": len(persistentes),
-            "desaparecidas": sum(
-                1 for item in historico if item.get("desapareceu") == "SIM"
-            ),
-            "lucro_teorico_usd": round(
-                sum(
-                    max(0, float(item.get("lucro_liquido_usd", 0)))
-                    for item in executaveis
-                ),
-                6,
-            ),
-            "melhor_lucro_usd": round(max(lucros) if lucros else 0, 6),
-            "duracao_media_ms": int(mean(duracoes) if duracoes else 0),
-            "duracao_mediana_ms": int(median(duracoes) if duracoes else 0),
-            "tx_simuladas": len(historico_transacoes),
-        }
-
-        painel["ultimas"] = [
-            {
-                "hora": item["timestamp"][11:19],
-                "rota": item["rota"],
-                "capital": item["capital_usdc"],
-                "dex1": item["dex_1"],
-                "dex2": item["dex_2"],
-                "liquido": item["lucro_liquido_usd"],
-                "executaria": item["executaria_hipoteticamente"],
-                "motivo": item["motivo"],
-                "duracao": item["duracao_ms"],
-                "desapareceu": item.get("desapareceu", "NÃO"),
-            }
-            for item in historico[:100]
-        ]
-
-        painel["transacoes"] = list(historico_transacoes[:50])
-
-
-# ============================================================
-# LOOP DE TRANSAÇÃO (SIMULAÇÃO / ACOMPANHAMENTO)
-# ============================================================
-
-def enfileirar_transacao_simulada(rota, capital, primeira, segunda, resultado, bloco):
-    tx_sim_id = hashlib.sha1(
-        f"{bloco}|{rota}|{capital}|{primeira['dex']}|{segunda['dex']}|{time.time()}".encode("utf-8")
-    ).hexdigest()[:12]
-
-    evento = {
-        "hora": agora().strftime("%H:%M:%S"),
-        "tx_sim_id": f"sim_{tx_sim_id}",
-        "bloco": bloco,
-        "rota": rota,
-        "capital": capital,
-        "perna_1": f"{primeira['dex']} -> {rota.split('-')[1]}",
-        "perna_2": f"{segunda['dex']} -> USDC",
-        "gas_units": resultado["gas_units"],
-        "liquido_usd": resultado["lucro_liquido_usd"],
-        "status": "SIMULADA_SEM_ENVIO",
-    }
-
-    with lock_estado:
-        fila_transacoes.append(evento)
-
-
-def loop_transacoes():
-    ciclo_tx = 0
+# ---------------- LOOP DE VARREDURA NO RENDER ----------------
+async def scanner_loop() -> None:
+    init_db()
+    active_coin: Optional[str] = None
 
     while True:
-        ciclo_tx += 1
         try:
-            assert EXECUTAR_TX is False
-            assert MODO_REAL is False
-            assert PRIVATE_KEY == ""
-            assert SIMULACAO_EXECUCAO is True
+            async with httpx.AsyncClient() as client:
+                if not active_coin:
+                    active_coin, _ = await resolve_gold_coin(client)
 
-            item = None
-            with lock_estado:
-                if fila_transacoes:
-                    item = fila_transacoes.pop(0)
-                total_hist = len(historico_transacoes)
-                bloco_atual = painel.get("bloco", 0)
+                # Busca contexto atualizado do ativo
+                dex_name = active_coin.split(":", 1)[0] if ":" in active_coin else ""
+                meta_payload: Dict[str, Any] = {"type": "metaAndAssetCtxs"}
+                if dex_name:
+                    meta_payload["dex"] = dex_name
 
-            if item:
-                print(
-                    f"🔁 [TX-LOOP #{ciclo_tx}] Bloco #{item['bloco']} | "
-                    f"Rota {item['rota']} (${item['capital']}) | "
-                    f"{item['perna_1']} | {item['perna_2']} | "
-                    f"Gas: {item['gas_units']} | Net: ${item['liquido_usd']:.4f} | "
-                    f"Status: {item['status']}",
-                    flush=True,
+                meta_task = hl_post(client, meta_payload)
+                book_task = hl_post(client, {"type": "l2Book", "coin": active_coin})
+                c1h_task = fetch_candles(client, active_coin, "1h", lookback_hours=240)
+                c15m_task = fetch_candles(client, active_coin, "15m", lookback_hours=48)
+
+                meta_res, book_res, c1h, c15m = await asyncio.gather(
+                    meta_task, book_task, c1h_task, c15m_task
                 )
 
-                with lock_estado:
-                    historico_transacoes.insert(0, item)
-                    del historico_transacoes[100:]
-                    painel["resumo"]["tx_simuladas"] = len(historico_transacoes)
-                    painel["transacoes"] = list(historico_transacoes[:50])
-            elif ciclo_tx % HEARTBEAT_TX_A_CADA_CICLOS == 0:
-                print(
-                    f"💓 [TX-LOOP #{ciclo_tx}] Ativo | Bloco #{bloco_atual} | "
-                    f"Fila vazia | TX simuladas: {total_hist}",
-                    flush=True,
-                )
+                asset_ctx = None
+                if isinstance(meta_res, list) and len(meta_res) >= 2:
+                    universe = meta_res[0].get("universe", [])
+                    ctxs = meta_res[1]
+                    for idx, asset in enumerate(universe):
+                        name = asset.get("name", "")
+                        full_name = f"{dex_name}:{name}" if dex_name and not name.startswith(f"{dex_name}:") else name
+                        if name == active_coin or full_name == active_coin or name.upper().endswith("GOLD"):
+                            if idx < len(ctxs):
+                                asset_ctx = ctxs[idx]
+                                break
 
-            time.sleep(INTERVALO_LOOP_TX_SEG)
+                snap = evaluate_gold_setup(active_coin, c1h, c15m, book_res, asset_ctx)
+                save_log(snap)
+                await send_telegram_if_configured(snap)
 
-        except Exception as erro:
-            print(f"⚠️ Erro no loop de transação: {erro}", flush=True)
-            time.sleep(2)
+                LATEST_STATE["status"] = "running"
+                LATEST_STATE["last_update"] = snap["timestamp_utc"]
+                LATEST_STATE["active_coin"] = active_coin
+                LATEST_STATE["error"] = None
+                LATEST_STATE["snapshot"] = snap
+        except Exception as exc:
+            active_coin = None
+            LATEST_STATE["status"] = "error"
+            LATEST_STATE["error"] = str(exc)
 
-
-# ============================================================
-# NOVA OPORTUNIDADE
-# ============================================================
-
-def registrar_nova_oportunidade(
-    chave,
-    rota,
-    capital,
-    primeira,
-    segunda,
-    resultado,
-    bloco,
-):
-    ts = time.time()
-
-    registro = {
-        "timestamp": iso_ms(),
-        "block_number": bloco,
-        "opportunity_id": opportunity_id(
-            rota,
-            capital,
-            primeira["dex"],
-            segunda["dex"],
-        ),
-        "rota": rota,
-        "capital_usdc": capital,
-        "ativo_intermediario": rota.split("-")[1],
-        "meio_token_quantidade": resultado["meio_token_quantidade"],
-        "dex_1": primeira["dex"],
-        "dex_2": segunda["dex"],
-        "quote_1_usdc": resultado["quote_1_usdc"],
-        "quote_final_usdc": resultado["quote_final_usdc"],
-        "lucro_bruto_usd": resultado["lucro_bruto_usd"],
-        "spread_bruto_pct": resultado["spread_bruto_pct"],
-        "gas_units": resultado["gas_units"],
-        "gas_usd": resultado["gas_usd"],
-        "slippage_reserva_usd": resultado["slippage_reserva_usd"],
-        "margem_seguranca_usd": MARGEM_SEGURANCA_USD,
-        "lucro_apos_gas_usd": resultado["lucro_apos_gas_usd"],
-        "lucro_liquido_usd": resultado["lucro_liquido_usd"],
-        "executaria_hipoteticamente": resultado["executaria"],
-        "motivo": resultado["motivo"],
-        "primeira_deteccao": iso_ms(),
-        "ultima_deteccao": "",
-        "duracao_ms": 0,
-        "observacoes": "SIMULACAO_SEM_TRANSACAO",
-        "desapareceu": "NÃO",
-    }
-
-    oportunidades_ativas[chave] = {
-        "inicio_ts": ts,
-        "ultimo_bloco": bloco,
-        "melhor_liquido": resultado["lucro_liquido_usd"],
-        "observacoes": 1,
-        "registro": registro,
-    }
-
-    if resultado["executaria"] == "SIM":
-        enfileirar_transacao_simulada(
-            rota,
-            capital,
-            primeira,
-            segunda,
-            resultado,
-            bloco,
-        )
-
-    return registro
+        await asyncio.sleep(SCAN_INTERVAL_SECONDS)
 
 
-# ============================================================
-# SCANNER
-# ============================================================
-
-def executar_scanner():
-    conectar()
-
-    print("")
-    print("=" * 76)
-    print("🔭 ROBÔ 1 — BASE ARBITRAGE SIMULATOR V4 (4 ESTRUTURAS)")
-    print("   Uniswap V3 • Aerodrome Slipstream • PancakeSwap V3 • Uniswap V4")
-    print("🧪 SIMULAÇÃO DE EXECUÇÃO • ZERO TRANSAÇÕES REAIS")
-    print("=" * 76)
-
-    eth_usd = obter_eth_usd()
-
-    print(f"RPC: {RPC_BASE}")
-    print(f"Chain ID: {CHAIN_ID}")
-    print(f"ETH: ${eth_usd:.2f}")
-    print("Capitais: " + ", ".join(f"${x}" for x in TAMANHOS_USDC))
-    print(f"Intervalo scanner: {INTERVALO_SCANNER:.2f}s | Loop TX: {INTERVALO_LOOP_TX_SEG:.2f}s")
-    print("=" * 76)
-
-    ciclo = 0
-
-    while True:
-        ciclo += 1
-
-        try:
-            bloco = int(w3.eth.block_number)
-            gas_price = int(w3.eth.gas_price)
-            eth_usd = obter_eth_usd()
-
-            if eth_usd <= 0:
-                raise RuntimeError("Preço ETH indisponível.")
-
-            with lock_estado:
-                painel["ciclo"] = ciclo
-                painel["bloco"] = bloco
-                painel["eth_usd"] = eth_usd
-                painel["ultima_atualizacao"] = iso_ms()
-                painel["status"] = f"Robô 1 (4 estruturas) | bloco #{bloco}"
-
-            vistas_neste_ciclo = set()
-
-            for capital in TAMANHOS_USDC:
-                entrada_units = unidades_por_token("USDC", capital)
-
-                for rota in rotas:
-                    token_meio = rota["meio"]
-                    nome_rota = rota["nome"]
-
-                    primeiras = melhores_quotes("USDC", token_meio, entrada_units)
-                    if not primeiras:
-                        continue
-
-                    for primeira in primeiras:
-                        amount_meio = int(primeira["amount_out"])
-                        segundas = melhores_quotes(token_meio, "USDC", amount_meio)
-                        if not segundas:
-                            continue
-
-                        for segunda in segundas:
-                            if primeira["dex"] == segunda["dex"]:
-                                continue
-
-                            chave = (
-                                f"{nome_rota}|"
-                                f"{capital}|"
-                                f"{primeira['dex']}|"
-                                f"{segunda['dex']}"
-                            )
-
-                            vistas_neste_ciclo.add(chave)
-
-                            resultado = calcular_simulacao(
-                                token_meio,
-                                capital,
-                                primeira,
-                                segunda,
-                                eth_usd,
-                                gas_price,
-                            )
-
-                            if resultado["spread_bruto_pct"] < SPREAD_MINIMO_PCT:
-                                continue
-
-                            if chave not in oportunidades_ativas:
-                                registrar_nova_oportunidade(
-                                    chave,
-                                    nome_rota,
-                                    capital,
-                                    primeira,
-                                    segunda,
-                                    resultado,
-                                    bloco,
-                                )
-
-                                with lock_estado:
-                                    painel["resumo"]["quotes"] += 1
-
-                                print("")
-                                print("💡 NOVA SIMULAÇÃO (ROBÔ 1 — 4 ESTRUTURAS)")
-                                print(f"   Capital: ${capital:.2f}")
-                                print(f"   Rota: {nome_rota}")
-                                print(f"   {primeira['dex']} → {segunda['dex']}")
-                                print(f"   Bruto: ${resultado['lucro_bruto_usd']:.4f}")
-                                print(f"   Gas: ${resultado['gas_usd']:.4f}")
-                                print(f"   Slippage: ${resultado['slippage_reserva_usd']:.4f}")
-                                print(f"   Margem: ${MARGEM_SEGURANCA_USD:.4f}")
-                                print(f"   Líquido: ${resultado['lucro_liquido_usd']:.4f}")
-                                print(f"   SIMULAÇÃO: {resultado['executaria']}")
-                                print(f"   Motivo: {resultado['motivo']}", flush=True)
-
-                            else:
-                                item = oportunidades_ativas[chave]
-                                item["ultimo_bloco"] = bloco
-                                item["observacoes"] += 1
-
-                                liquido_atual = float(resultado["lucro_liquido_usd"])
-                                if liquido_atual > float(item["melhor_liquido"]):
-                                    item["melhor_liquido"] = liquido_atual
-
-                                vida_ms = (time.time() - item["inicio_ts"]) * 1000
-                                if vida_ms >= TIMEOUT_OPORTUNIDADE_MS:
-                                    item["registro"]["observacoes"] = (
-                                        f"PERSISTIU_{item['observacoes']}_OBSERVACOES"
-                                    )
-                                    fechar_oportunidade(
-                                        chave,
-                                        time.time(),
-                                        bloco,
-                                        "NÃO",
-                                    )
-
-            agora_ts = time.time()
-
-            for chave in list(oportunidades_ativas.keys()):
-                if chave in vistas_neste_ciclo:
-                    continue
-
-                item = oportunidades_ativas[chave]
-                vida_ms = (agora_ts - item["inicio_ts"]) * 1000
-
-                if vida_ms >= TIMEOUT_OPORTUNIDADE_MS:
-                    fechar_oportunidade(
-                        chave,
-                        agora_ts,
-                        bloco,
-                        "SIM",
-                    )
-
-            atualizar_painel_historico()
-
-            if ciclo % 10 == 0:
-                resumo = painel["resumo"]
-                print("")
-                print("-" * 70)
-                print("📊 RESUMO DA SIMULAÇÃO — ROBÔ 1 (4 ESTRUTURAS)")
-                print(f"Quotes: {resumo['quotes']}")
-                print(f"Oportunidades: {resumo['oportunidades']}")
-                print(f"Viáveis: {resumo['viaveis']}")
-                print(f"Persistentes: {resumo['persistentes']}")
-                print(f"Desaparecidas: {resumo['desaparecidas']}")
-                print(f"TX simuladas: {resumo['tx_simuladas']}")
-                print(f"Lucro teórico: ${resumo['lucro_teorico_usd']:.4f}")
-                print(f"Melhor: ${resumo['melhor_lucro_usd']:.4f}")
-                print(f"Duração média: {resumo['duracao_media_ms']} ms")
-                print(f"Duração mediana: {resumo['duracao_mediana_ms']} ms")
-                print("-" * 70, flush=True)
-
-                salvar_resumo()
-
-            time.sleep(INTERVALO_SCANNER)
-
-        except Exception as erro:
-            print(f"⚠️ Erro no ciclo: {erro}", flush=True)
-            time.sleep(2)
+@app.on_event("startup")
+async def on_startup() -> None:
+    asyncio.create_task(scanner_loop())
 
 
-# ============================================================
-# DASHBOARD
-# ============================================================
+# ---------------- ROTAS API + PAINEL WEB (IPAD / IPHONE) ----------------
+@app.get("/api/status")
+def api_status() -> JSONResponse:
+    return JSONResponse(
+        {
+            "state": LATEST_STATE,
+            "logs": fetch_recent_logs(limit=60, only_alerts=False),
+            "alerts": fetch_recent_logs(limit=30, only_alerts=True),
+        }
+    )
 
-HTML = """
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard() -> str:
+    return """
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Robô 1 — Base Arbitrage Simulator V4</title>
-<style>
-body { margin:0; background:#090d16; color:#f3f4f6; font-family:Arial,sans-serif; }
-.wrap { max-width:1400px; margin:auto; padding:22px; }
-.card { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:15px; }
-.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-top:15px; }
-.label { color:#9ca3af; font-size:12px; }
-.value { font-size:22px; font-weight:bold; margin-top:7px; }
-.ok { color:#34d399; }
-.warn { color:#fbbf24; }
-.bad { color:#f87171; }
-.status { margin-top:15px; padding:13px; background:#111827; border-radius:12px; border:1px solid #1f2937; }
-.small { color:#9ca3af; font-size:12px; margin-top:8px; }
-table { width:100%; border-collapse:collapse; margin-top:20px; }
-th,td { padding:9px; border-bottom:1px solid #1f2937; font-size:12px; text-align:left; }
-th { color:#9ca3af; }
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gold Perp Scanner V2</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #111317; color: #f2f4f8; margin: 0; padding: 16px; }
+    .card { background: #1a1e26; border: 1px solid #2b313e; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 12px; }
+    .long { background: #133826; color: #4ade80; }
+    .short { background: #3b171d; color: #f87171; }
+    .neutro { background: #2c313d; color: #cbd5e1; }
+    .warn { background: #3b2f13; color: #fbbf24; font-size: 12px; padding: 8px 12px; border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #262c38; }
+    .muted { color: #94a3b8; font-size: 12px; }
+  </style>
 </head>
 <body>
-<div class="wrap">
-<h1>⚡ Robô 1 — Base Arbitrage Simulator V4 (4 Estruturas)</h1>
-<div class="label">Uniswap V3 • Aerodrome Slipstream • PancakeSwap V3 • Uniswap V4 • SIMULAÇÃO ZERO TRANSAÇÕES</div>
-<div class="status" id="status">Carregando...</div>
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <div>
+        <h2 style="margin:0;">GOLD PERP — SCANNER V2</h2>
+        <div id="meta-line" class="muted">Carregando...</div>
+      </div>
+      <div class="warn">⚠️ SOMENTE SINAL — Nenhuma ordem enviada</div>
+    </div>
+  </div>
 
-<div class="grid">
-<div class="card"><div class="label">Quotes</div><div class="value" id="quotes">0</div></div>
-<div class="card"><div class="label">Oportunidades</div><div class="value" id="opp">0</div></div>
-<div class="card"><div class="label">Viáveis</div><div class="value ok" id="viaveis">0</div></div>
-<div class="card"><div class="label">Persistentes</div><div class="value ok" id="persistentes">0</div></div>
-<div class="card"><div class="label">Desaparecidas</div><div class="value warn" id="desaparecidas">0</div></div>
-<div class="card"><div class="label">TX simuladas</div><div class="value ok" id="txsim">0</div></div>
-<div class="card"><div class="label">Lucro teórico</div><div class="value ok" id="lucro">$0.0000</div></div>
-<div class="card"><div class="label">Melhor</div><div class="value ok" id="melhor">$0.0000</div></div>
-<div class="card"><div class="label">Duração média</div><div class="value" id="dur">0 ms</div></div>
-</div>
+  <div class="card" id="main-signal">Aguardando primeira leitura...</div>
 
-<div class="small">
-Estruturas monitoradas na Base: Uniswap V3, Aerodrome Slipstream, PancakeSwap V3 e Uniswap V4.<br>
-"Desaparecida" significa apenas que o quote deixou de aparecer. Não prova captura por outro trader.
-</div>
+  <div class="card">
+    <h3 style="margin-top:0;">Histórico de Sinais & Leituras (Todos os registros)</h3>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Hora (UTC)</th>
+            <th>Dir</th>
+            <th>Score</th>
+            <th>Preço</th>
+            <th>Stop</th>
+            <th>Alvo 1</th>
+            <th>R/R</th>
+            <th>Decisão / Motivos</th>
+          </tr>
+        </thead>
+        <tbody id="logs-body"></tbody>
+      </table>
+    </div>
+  </div>
 
-<h2>Loop de transações simuladas</h2>
-<table>
-<thead>
-<tr>
-<th>Hora</th><th>ID</th><th>Bloco</th><th>Rota</th><th>Capital</th>
-<th>Perna 1</th><th>Perna 2</th><th>Gas</th><th>Líquido</th><th>Status</th>
-</tr>
-</thead>
-<tbody id="txlinhas"></tbody>
-</table>
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        const st = data.state;
+        const s = st.snapshot;
 
-<h2>Últimas simulações</h2>
-<table>
-<thead>
-<tr>
-<th>Hora</th><th>Capital</th><th>Rota</th><th>DEX 1</th><th>DEX 2</th>
-<th>Líquido</th><th>Resultado</th><th>Motivo</th><th>Vida</th><th>Sumiu</th>
-</tr>
-</thead>
-<tbody id="linhas"></tbody>
-</table>
-</div>
+        document.getElementById('meta-line').textContent =
+          `Ativo: ${st.active_coin || '-'} | Status: ${st.status} | Atualizado: ${st.last_update || '-'}` +
+          (st.error ? ` | Erro: ${st.error}` : '');
 
-<script>
-function textoSeguro(valor) { return String(valor ?? ""); }
-async function atualizar() {
-    try {
-        const resposta = await fetch("/api/status", {cache:"no-store"});
-        const dados = await resposta.json();
-        const resumo = dados.resumo || {};
-
-        document.getElementById("status").innerText =
-            textoSeguro(dados.status)
-            + " | ETH: $" + Number(dados.eth_usd || 0).toFixed(2)
-            + " | Bloco #" + textoSeguro(dados.bloco)
-            + " | " + textoSeguro(dados.ultima_atualizacao);
-
-        document.getElementById("quotes").innerText = resumo.quotes || 0;
-        document.getElementById("opp").innerText = resumo.oportunidades || 0;
-        document.getElementById("viaveis").innerText = resumo.viaveis || 0;
-        document.getElementById("persistentes").innerText = resumo.persistentes || 0;
-        document.getElementById("desaparecidas").innerText = resumo.desaparecidas || 0;
-        document.getElementById("txsim").innerText = resumo.tx_simuladas || 0;
-        document.getElementById("lucro").innerText = "$" + Number(resumo.lucro_teorico_usd || 0).toFixed(4);
-        document.getElementById("melhor").innerText = "$" + Number(resumo.melhor_lucro_usd || 0).toFixed(4);
-        document.getElementById("dur").innerText = (resumo.duracao_media_ms || 0) + " ms";
-
-        const txBody = document.getElementById("txlinhas");
-        txBody.innerHTML = "";
-        for (const tx of (dados.transacoes || [])) {
-            const tr = document.createElement("tr");
-            for (const valor of [
-                tx.hora,
-                tx.tx_sim_id,
-                "#" + textoSeguro(tx.bloco),
-                tx.rota,
-                "$" + Number(tx.capital || 0).toFixed(2),
-                tx.perna_1,
-                tx.perna_2,
-                tx.gas_units,
-                "$" + Number(tx.liquido_usd || 0).toFixed(4),
-                tx.status
-            ]) {
-                const td = document.createElement("td");
-                td.textContent = textoSeguro(valor);
-                tr.appendChild(td);
-            }
-            txBody.appendChild(tr);
+        if (s) {
+          const dirClass = s.direction === 'LONG' ? 'long' : (s.direction === 'SHORT' ? 'short' : 'neutro');
+          const icon = s.direction === 'LONG' ? '🟢' : (s.direction === 'SHORT' ? '🔴' : '⚪');
+          const m = s.metrics || {};
+          document.getElementById('main-signal').innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+              <div>
+                <span class="pill ${dirClass}">${icon} ${s.direction}</span>
+                <strong style="font-size:20px; margin-left:8px;">$${Number(s.price).toFixed(2)}</strong>
+              </div>
+              <div><strong>Score: ${s.score}/100</strong> (${s.decision})</div>
+            </div>
+            <div class="grid" style="margin-bottom:12px;">
+              <div><div class="muted">Entrada</div><strong>${s.entry ? '$' + Number(s.entry).toFixed(2) : '-'}</strong></div>
+              <div><div class="muted">Stop</div><strong>${s.stop ? '$' + Number(s.stop).toFixed(2) : '-'}</strong></div>
+              <div><div class="muted">Alvo 1 / Alvo 2</div><strong>${s.target1 ? '$' + Number(s.target1).toFixed(2) + ' / $' + Number(s.target2).toFixed(2) : '-'}</strong></div>
+              <div><div class="muted">Risco/Retorno</div><strong>${s.rr1 ? '1:' + s.rr1 + ' / 1:' + s.rr2 : '-'}</strong></div>
+              <div><div class="muted">Alavancagem</div><strong>${s.leverage}</strong></div>
+            </div>
+            <div class="muted" style="margin-bottom:8px;">
+              1H: ${m.bias_1h} (${m.struct_1h}, RSI ${m.rsi_1h}) |
+              15M: ${m.bias_15m} (${m.struct_15m}, RSI ${m.rsi_15m}, Vol ${m.vol_ratio_15m}x) |
+              Book Top5: ${m.imbalance_top5_pct}% | Spread: ${m.spread_pct}% | Funding: ${m.funding_pct}%
+            </div>
+            <div class="muted">Motivos: ${(s.reasons || []).join(' • ')}</div>
+          `;
         }
 
-        const tbody = document.getElementById("linhas");
-        tbody.innerHTML = "";
-        for (const op of (dados.ultimas || [])) {
-            const tr = document.createElement("tr");
-            const campos = [
-                op.hora,
-                "$" + Number(op.capital || 0).toFixed(2),
-                op.rota,
-                op.dex1,
-                op.dex2,
-                "$" + Number(op.liquido || 0).toFixed(4),
-                op.executaria,
-                op.motivo,
-                (op.duracao || 0) + " ms",
-                op.desapareceu
-            ];
-            for (const valor of campos) {
-                const td = document.createElement("td");
-                td.textContent = textoSeguro(valor);
-                tr.appendChild(td);
-            }
-            tr.children[6].className = op.executaria === "SIM" ? "ok" : "bad";
-            tbody.appendChild(tr);
-        }
-    } catch (erro) {
-        document.getElementById("status").innerText = "Reconectando...";
+        const tbody = document.getElementById('logs-body');
+        tbody.innerHTML = (data.logs || []).map(r => `
+          <tr>
+            <td>${r.timestamp_utc.slice(11, 19)}</td>
+            <td>${r.direction}</td>
+            <td>${r.score}</td>
+            <td>$${Number(r.price).toFixed(2)}</td>
+            <td>${r.stop ? '$' + Number(r.stop).toFixed(2) : '-'}</td>
+            <td>${r.target1 ? '$' + Number(r.target1).toFixed(2) : '-'}</td>
+            <td>${r.rr1 ? '1:' + r.rr1 : '-'}</td>
+            <td class="muted"><strong>${r.decision}</strong>: ${(r.reasons || []).join('; ')}</td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        console.error(e);
+      }
     }
-}
-setInterval(atualizar, 2000);
-atualizar();
-</script>
+    refresh();
+    setInterval(refresh, 10000);
+  </script>
 </body>
 </html>
 """
-
-
-# ============================================================
-# HTTP
-# ============================================================
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        return
-
-    def do_GET(self):
-        caminho = self.path.split("?", 1)[0]
-
-        if caminho == "/health":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"OK")
-            return
-
-        if caminho == "/api/reset":
-            limpar_memoria()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(b'{"status":"memoria_limpa"}')
-            return
-
-        if caminho == "/api/status":
-            with lock_estado:
-                dados = json.dumps(painel, ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(dados)
-            return
-
-        pagina = HTML.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(pagina)
-
-
-# ============================================================
-# WEB
-# ============================================================
-
-def iniciar_web():
-    servidor = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"🌐 Dashboard: porta {PORT}", flush=True)
-    servidor.serve_forever()
-
-
-# ============================================================
-# MAIN
-# ============================================================
-
-if __name__ == "__main__":
-    assert EXECUTAR_TX is False
-    assert MODO_REAL is False
-    assert PRIVATE_KEY == ""
-    assert SIMULACAO_EXECUCAO is True
-
-    print("")
-    print("=" * 76)
-    print("🛡️ ROBÔ 1 (4 ESTRUTURAS) — MODO SEGURO ATIVO")
-    print("Nenhuma transação será assinada.")
-    print("Nenhuma transação será enviada.")
-    print("Nenhuma private key será utilizada.")
-    print("=" * 76)
-
-    threading.Thread(target=iniciar_web, daemon=True).start()
-    threading.Thread(target=loop_transacoes, daemon=True).start()
-    executar_scanner()
