@@ -12,30 +12,37 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
-SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "60"))
-MIN_SCORE = int(os.getenv("MIN_SCORE", "80"))
-MIN_RR = float(os.getenv("MIN_RR", "2.0"))
-DB_PATH = os.getenv("DB_PATH", "/tmp/gold_scanner_v4_2_bb.db")
-COIN_CANDIDATES = [
+# ---------------- CONFIGURAÇÃO CENTRAL ----------------
+SIMULACAO_APENAS: bool = True  # Sempre True: execução real desligada
+SCAN_INTERVAL_SECONDS: int = int(os.getenv("SCAN_INTERVAL_SECONDS", "60"))
+MIN_SCORE: int = int(os.getenv("MIN_SCORE", "80"))
+MIN_RR: float = float(os.getenv("MIN_RR", "2.0"))
+DB_PATH: str = os.getenv("DB_PATH", "/tmp/gold_scanner_v4_3.db")
+COIN_CANDIDATES: List[str] = [
     c.strip()
     for c in os.getenv("GOLD_COIN_CANDIDATES", "xyz:GOLD,GOLD").split(",")
     if c.strip()
 ]
 
-# Parâmetros da Banca e Rebalanceamento (Quarta: $65 | Sábado: $200)
-INITIAL_BANKROLL_USD = float(os.getenv("TEST_BANKROLL_USD", "65.0"))
-SLICE_MARGIN_PCT = float(os.getenv("SLICE_MARGIN_PCT", "15.0"))
-MAX_TOTAL_MARGIN_PCT = float(os.getenv("MAX_TOTAL_MARGIN_PCT", "85.0"))
-LEVERAGE_X = float(os.getenv("LEVERAGE_X", "1.0"))
-DAILY_MAX_LOSS_PCT = float(os.getenv("DAILY_MAX_LOSS_PCT", "6.0"))
+# Banca e Rebalanceamento Controlado
+INITIAL_BANKROLL_USD: float = float(os.getenv("TEST_BANKROLL_USD", "65.0"))
+SLICE_MARGIN_PCT: float = float(os.getenv("SLICE_MARGIN_PCT", "15.0"))
+MAX_TOTAL_MARGIN_PCT: float = float(os.getenv("MAX_TOTAL_MARGIN_PCT", "85.0"))
+LEVERAGE_X: float = float(os.getenv("LEVERAGE_X", "1.0"))
+DAILY_MAX_LOSS_PCT: float = float(os.getenv("DAILY_MAX_LOSS_PCT", "6.0"))
 
-# Parâmetros do BB %b (apoio sem trava)
-BB_PERIOD = int(os.getenv("BB_PERIOD", "20"))
-BB_STD_DEV = float(os.getenv("BB_STD_DEV", "2.0"))
-BB_LONG_MIN = float(os.getenv("BB_LONG_MIN", "0.96"))
-BB_SHORT_MAX = float(os.getenv("BB_SHORT_MAX", "0.03"))
+# Regras anti-empilhamento por ciclo
+MAX_CYCLE_ENTRIES: int = int(os.getenv("MAX_CYCLE_ENTRIES", "3"))  # Máx #1, #2, #3 por ciclo
+MIN_REBALANCE_COOLDOWN_SEC: int = int(os.getenv("MIN_REBALANCE_COOLDOWN_SEC", "600"))  # 10 min
+MIN_REBALANCE_MOVE_USD: float = float(os.getenv("MIN_REBALANCE_MOVE_USD", "2.50"))  # Distância mínima no preço
 
-app = FastAPI(title="Gold Perp Scanner V4.2 — Rebalanceamento + BB %b")
+# BB %b (apoio sem trava)
+BB_PERIOD: int = int(os.getenv("BB_PERIOD", "20"))
+BB_STD_DEV: float = float(os.getenv("BB_STD_DEV", "2.0"))
+BB_LONG_MIN: float = float(os.getenv("BB_LONG_MIN", "0.96"))
+BB_SHORT_MAX: float = float(os.getenv("BB_SHORT_MAX", "0.03"))
+
+app = FastAPI(title="Gold Perp Scanner V4.3 — Simulação Estruturada")
 
 LATEST_STATE: Dict[str, Any] = {
     "status": "starting",
@@ -43,10 +50,23 @@ LATEST_STATE: Dict[str, Any] = {
     "active_coin": None,
     "error": None,
     "snapshot": None,
+    "last_action_label": "SEM POSIÇÃO",
 }
 
 
-# ---------------- BANCO DE DADOS & PAPER TRADING ----------------
+def parse_utc_ts(ts_str: Optional[str]) -> float:
+    if not ts_str:
+        return 0.0
+    clean = ts_str.replace(" UTC", "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(clean, fmt).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+# ---------------- BANCO DE DADOS ----------------
 def init_db() -> None:
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
@@ -60,13 +80,15 @@ def init_db() -> None:
                 direction TEXT NOT NULL,
                 decision TEXT NOT NULL,
                 score INTEGER NOT NULL,
+                signal_label TEXT NOT NULL,
+                position_state TEXT NOT NULL,
                 entry_price REAL,
                 stop_price REAL,
                 target1_price REAL,
                 target2_price REAL,
                 rr_1 REAL,
                 allocated_usd REAL,
-                trade_status TEXT,
+                event_label TEXT NOT NULL,
                 pnl_usd REAL,
                 bankroll_after REAL,
                 reasons_json TEXT NOT NULL
@@ -83,12 +105,13 @@ def init_db() -> None:
                 coin TEXT NOT NULL,
                 direction TEXT NOT NULL,
                 avg_entry_price REAL NOT NULL,
+                last_layer_price REAL NOT NULL,
                 stop_price REAL NOT NULL,
                 target1_price REAL NOT NULL,
                 target2_price REAL NOT NULL,
                 allocated_usd REAL NOT NULL,
                 position_size_usd REAL NOT NULL,
-                rebalance_count INTEGER NOT NULL DEFAULT 1,
+                layer_count INTEGER NOT NULL DEFAULT 1,
                 status TEXT NOT NULL,
                 exit_price REAL,
                 pnl_usd REAL DEFAULT 0.0
@@ -98,7 +121,7 @@ def init_db() -> None:
         conn.commit()
 
 
-def get_paper_summary(current_price: Optional[float] = None) -> Dict[str, Any]:
+def get_position_state_and_summary(current_price: Optional[float] = None) -> Dict[str, Any]:
     today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -112,11 +135,14 @@ def get_paper_summary(current_price: Optional[float] = None) -> Dict[str, Any]:
             "SELECT * FROM paper_positions ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
-    realized_pnl = sum(float(r["pnl_usd"] or 0.0) for r in closed_rows)
-    daily_pnl = sum(
-        float(r["pnl_usd"] or 0.0)
-        for r in closed_rows
-        if str(r["closed_at"] or "").startswith(today_prefix)
+    realized_pnl = round(sum(float(r["pnl_usd"] or 0.0) for r in closed_rows), 2)
+    daily_pnl = round(
+        sum(
+            float(r["pnl_usd"] or 0.0)
+            for r in closed_rows
+            if str(r["closed_at"] or "").startswith(today_prefix)
+        ),
+        2,
     )
     wins = sum(1 for r in closed_rows if r["status"] == "WIN")
     losses = sum(1 for r in closed_rows if r["status"] == "LOSS")
@@ -125,8 +151,10 @@ def get_paper_summary(current_price: Optional[float] = None) -> Dict[str, Any]:
     open_pos: Optional[Dict[str, Any]] = None
     allocated_total = 0.0
     floating_pnl = 0.0
+    position_state = "SEM POSIÇÃO"
 
     if open_row:
+        position_state = "SIMULADA ABERTA"
         open_pos = dict(open_row)
         allocated_total = float(open_pos["allocated_usd"] or 0.0)
         if current_price and current_price > 0:
@@ -140,41 +168,46 @@ def get_paper_summary(current_price: Optional[float] = None) -> Dict[str, Any]:
             floating_pnl = round(pos_usd * pct, 2)
         open_pos["floating_pnl"] = floating_pnl
         open_pos["label"] = (
-            "🧪 TESTE COMPRA" if open_pos["direction"] == "LONG" else "🧪 TESTE VENDA"
+            "SIMULADA COMPRA" if open_pos["direction"] == "LONG" else "SIMULADA VENDA"
         )
+    elif last_pos_row:
+        position_state = "ENCERRADA"
 
     daily_loss_limit = round(INITIAL_BANKROLL_USD * (DAILY_MAX_LOSS_PCT / 100.0), 2)
     daily_halted = daily_pnl <= -daily_loss_limit
 
-    last_event = None
+    last_event = "Nenhuma posição simulada registrada"
     if last_pos_row:
         lp = dict(last_pos_row)
         side_txt = "COMPRA (LONG)" if lp["direction"] == "LONG" else "VENDA (SHORT)"
-        reb_n = int(lp["rebalance_count"] or 1)
+        layers = int(lp["layer_count"] or 1)
         if lp["status"] == "ABERTA":
-            tipo = "REBALANCEAMENTO" if reb_n > 1 else "ENTRADA"
+            tipo = f"CAMADA #{layers}/{MAX_CYCLE_ENTRIES}"
             last_event = (
-                f"🧪 TESTE {side_txt} ({tipo} #{reb_n}) — Médio ${float(lp['avg_entry_price']):.2f} "
+                f"SIMULADA ABERTA — {side_txt} ({tipo}) | Médio ${float(lp['avg_entry_price']):.2f} "
                 f"| Alocado ${float(lp['allocated_usd']):.2f}"
             )
         else:
             last_event = (
-                f"🧪 TESTE SAÍDA {lp['status']} ({side_txt}) @ ${float(lp['exit_price']):.2f} "
+                f"ENCERRADA ({lp['status']}) — {side_txt} @ ${float(lp['exit_price']):.2f} "
                 f"({float(lp['pnl_usd']):+.2f})"
             )
 
     return {
+        "simulacao_apenas": SIMULACAO_APENAS,
+        "position_state": position_state,
         "initial_bankroll": round(INITIAL_BANKROLL_USD, 2),
         "current_bankroll": current_bankroll,
         "free_margin": round(max(0.0, current_bankroll - allocated_total), 2),
         "allocated_total": round(allocated_total, 2),
-        "realized_pnl": round(realized_pnl, 2),
-        "daily_pnl": round(daily_pnl, 2),
+        "realized_pnl": realized_pnl,
+        "daily_pnl": daily_pnl,
         "daily_loss_limit": daily_loss_limit,
         "daily_halted": daily_halted,
         "floating_pnl": floating_pnl,
         "wins": wins,
         "losses": losses,
+        "max_cycle_entries": MAX_CYCLE_ENTRIES,
         "open_position": open_pos,
         "last_event": last_event,
     }
@@ -238,10 +271,14 @@ def check_exit_open_position(current_price: float, now_iso: str) -> Optional[Dic
     return None
 
 
-def process_rebalance_cycle(
+def process_simulated_position(
     snap: Dict[str, Any], closed_pos: Optional[Dict[str, Any]]
-) -> Tuple[Optional[float], str, Optional[float], float]:
-    summary = get_paper_summary(snap["price"])
+) -> Tuple[Optional[float], str, str, Optional[float], float]:
+    """
+    Retorna: (allocated_usd, position_state, event_label, pnl_usd, bankroll_after)
+    Nunca envia ordens reais (SIMULACAO_APENAS = True).
+    """
+    summary = get_position_state_and_summary(snap["price"])
     bankroll = summary["current_bankroll"]
     open_pos = summary["open_position"]
 
@@ -249,40 +286,86 @@ def process_rebalance_cycle(
         pnl_val = float(closed_pos["pnl_usd"] or 0.0)
         return (
             None,
-            f"🧪 TESTE SAÍDA {closed_pos['status']} (${float(closed_pos['exit_price']):.2f})",
+            "ENCERRADA",
+            f"ENCERRADA {closed_pos['status']} @ ${float(closed_pos['exit_price']):.2f}",
             pnl_val,
             bankroll,
         )
 
     if summary["daily_halted"]:
-        return None, f"TRAVA DIÁRIA (-{DAILY_MAX_LOSS_PCT:.0f}%)", None, bankroll
+        state_now = "SIMULADA ABERTA" if open_pos else "SEM POSIÇÃO"
+        return None, state_now, f"TRAVA DIÁRIA (-{DAILY_MAX_LOSS_PCT:.0f}%)", None, bankroll
 
-    if snap["decision"] != "ALERTA" or not snap.get("entry") or not snap.get("stop"):
+    # Se há posição simulada aberta, uma leitura NEUTRO/IGNORA não fecha nem envia ordem real
+    if snap["decision"] != "ALERTA" or snap["score"] < MIN_SCORE or not snap.get("entry") or not snap.get("stop"):
         if open_pos:
-            reb = int(open_pos["rebalance_count"] or 1)
-            return None, f"ABERTA (Médio ${float(open_pos['avg_entry_price']):.2f} | #{reb})", None, bankroll
-        return None, "SEM ORDEM (IGNORA)", None, bankroll
+            layers = int(open_pos["layer_count"] or 1)
+            return (
+                None,
+                "SIMULADA ABERTA",
+                f"MANTIDA ({layers}/{MAX_CYCLE_ENTRIES} camadas | Médio ${float(open_pos['avg_entry_price']):.2f})",
+                None,
+                bankroll,
+            )
+        return None, summary["position_state"], "SEM NOVA ENTRADA", None, bankroll
 
-    if open_pos and open_pos["direction"] != snap["direction"]:
-        return (
-            None,
-            f"AGUARDANDO FECHAR {open_pos['direction']} (${float(open_pos['avg_entry_price']):.2f})",
-            None,
-            bankroll,
-        )
+    # Nova entrada ou rebalanceamento exige score >= MIN_SCORE e direção válida
+    new_price = float(snap["entry"])
+
+    if open_pos:
+        if open_pos["direction"] != snap["direction"]:
+            return (
+                None,
+                "SIMULADA ABERTA",
+                f"AGUARDANDO FECHAR {open_pos['direction']}",
+                None,
+                bankroll,
+            )
+
+        current_layers = int(open_pos["layer_count"] or 1)
+        if current_layers >= MAX_CYCLE_ENTRIES:
+            return (
+                None,
+                "SIMULADA ABERTA",
+                f"LIMITE DE CAMADAS ({current_layers}/{MAX_CYCLE_ENTRIES})",
+                None,
+                bankroll,
+            )
+
+        last_upd_ts = parse_utc_ts(open_pos.get("updated_at"))
+        now_ts = parse_utc_ts(snap.get("timestamp_utc"))
+        elapsed_sec = now_ts - last_upd_ts if (last_upd_ts and now_ts) else MIN_REBALANCE_COOLDOWN_SEC
+        if elapsed_sec < MIN_REBALANCE_COOLDOWN_SEC:
+            rem = int(MIN_REBALANCE_COOLDOWN_SEC - elapsed_sec)
+            return (
+                None,
+                "SIMULADA ABERTA",
+                f"COOLDOWN REBALANCE ({rem}s)",
+                None,
+                bankroll,
+            )
+
+        last_layer_px = float(open_pos.get("last_layer_price") or open_pos["avg_entry_price"])
+        price_delta_usd = abs(new_price - last_layer_px)
+        if price_delta_usd < MIN_REBALANCE_MOVE_USD:
+            return (
+                None,
+                "SIMULADA ABERTA",
+                f"DISTÂNCIA MÍNIMA (${price_delta_usd:.2f} < ${MIN_REBALANCE_MOVE_USD:.2f})",
+                None,
+                bankroll,
+            )
 
     max_alloc_allowed = round(bankroll * (MAX_TOTAL_MARGIN_PCT / 100.0), 2)
     current_alloc = float(open_pos["allocated_usd"]) if open_pos else 0.0
     remaining_capacity = round(max(0.0, max_alloc_allowed - current_alloc), 2)
-
     slice_usd = round(bankroll * (SLICE_MARGIN_PCT / 100.0), 2)
     add_alloc = round(min(slice_usd, remaining_capacity, summary["free_margin"]), 2)
 
     if add_alloc < 1.0:
-        reb = int(open_pos["rebalance_count"] or 1) if open_pos else 1
-        return None, f"MARGEM MÁXIMA ATINGIDA (#{reb})", None, bankroll
+        state_now = "SIMULADA ABERTA" if open_pos else "SEM POSIÇÃO"
+        return None, state_now, "MARGEM INSUFICIENTE", None, bankroll
 
-    new_price = float(snap["entry"])
     add_size_usd = round(add_alloc * LEVERAGE_X, 2)
 
     with sqlite3.connect(DB_PATH) as conn:
@@ -291,15 +374,16 @@ def process_rebalance_cycle(
                 """
                 INSERT INTO paper_positions (
                     opened_at, updated_at, coin, direction, avg_entry_price,
-                    stop_price, target1_price, target2_price,
-                    allocated_usd, position_size_usd, rebalance_count, status, pnl_usd
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'ABERTA', 0.0)
+                    last_layer_price, stop_price, target1_price, target2_price,
+                    allocated_usd, position_size_usd, layer_count, status, pnl_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'ABERTA', 0.0)
                 """,
                 (
                     snap["timestamp_utc"],
                     snap["timestamp_utc"],
                     snap["coin"],
                     snap["direction"],
+                    new_price,
                     new_price,
                     float(snap["stop"]),
                     float(snap["target1"]),
@@ -309,24 +393,17 @@ def process_rebalance_cycle(
                 ),
             )
             conn.commit()
-            label = (
-                "🧪 TESTE COMPRA (ENTRADA #1)"
-                if snap["direction"] == "LONG"
-                else "🧪 TESTE VENDA (ENTRADA #1)"
-            )
-            return add_alloc, label, None, bankroll
+            side_lbl = "COMPRA" if snap["direction"] == "LONG" else "VENDA"
+            return add_alloc, "SIMULADA ABERTA", f"SIMULADA {side_lbl} #1/{MAX_CYCLE_ENTRIES}", None, bankroll
 
         old_entry = float(open_pos["avg_entry_price"])
         old_size = float(open_pos["position_size_usd"])
         old_alloc = float(open_pos["allocated_usd"])
-        old_reb = int(open_pos["rebalance_count"] or 1)
+        new_layer = int(open_pos["layer_count"] or 1) + 1
 
         total_size = round(old_size + add_size_usd, 2)
         total_alloc = round(old_alloc + add_alloc, 2)
-        new_avg_entry = round(
-            ((old_entry * old_size) + (new_price * add_size_usd)) / total_size, 2
-        )
-        new_reb = old_reb + 1
+        new_avg_entry = round(((old_entry * old_size) + (new_price * add_size_usd)) / total_size, 2)
 
         stop_dist = abs(float(snap["entry"]) - float(snap["stop"]))
         if snap["direction"] == "LONG":
@@ -341,37 +418,41 @@ def process_rebalance_cycle(
         conn.execute(
             """
             UPDATE paper_positions
-            SET updated_at = ?, avg_entry_price = ?, stop_price = ?,
-                target1_price = ?, target2_price = ?,
-                allocated_usd = ?, position_size_usd = ?, rebalance_count = ?
+            SET updated_at = ?, avg_entry_price = ?, last_layer_price = ?,
+                stop_price = ?, target1_price = ?, target2_price = ?,
+                allocated_usd = ?, position_size_usd = ?, layer_count = ?
             WHERE id = ?
             """,
             (
                 snap["timestamp_utc"],
                 new_avg_entry,
+                new_price,
                 new_stop,
                 new_target1,
                 new_target2,
                 total_alloc,
                 total_size,
-                new_reb,
+                new_layer,
                 open_pos["id"],
             ),
         )
         conn.commit()
 
-    label = (
-        f"🧪 TESTE COMPRA (REBALANCEAMENTO #{new_reb} | Médio ${new_avg_entry:.2f})"
-        if snap["direction"] == "LONG"
-        else f"🧪 TESTE VENDA (REBALANCEAMENTO #{new_reb} | Médio ${new_avg_entry:.2f})"
+    side_lbl = "COMPRA" if snap["direction"] == "LONG" else "VENDA"
+    return (
+        add_alloc,
+        "SIMULADA ABERTA",
+        f"REBALANCE #{new_layer}/{MAX_CYCLE_ENTRIES} ({side_lbl} | Médio ${new_avg_entry:.2f})",
+        None,
+        bankroll,
     )
-    return add_alloc, label, None, bankroll
 
 
 def save_log(
     snap: Dict[str, Any],
     allocated_usd: Optional[float],
-    trade_status: str,
+    position_state: str,
+    event_label: str,
     pnl_usd: Optional[float],
     bankroll_after: float,
 ) -> None:
@@ -380,9 +461,10 @@ def save_log(
             """
             INSERT INTO signal_logs (
                 timestamp_utc, coin, price, direction, decision, score,
-                entry_price, stop_price, target1_price, target2_price,
-                rr_1, allocated_usd, trade_status, pnl_usd, bankroll_after, reasons_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                signal_label, position_state, entry_price, stop_price,
+                target1_price, target2_price, rr_1, allocated_usd,
+                event_label, pnl_usd, bankroll_after, reasons_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snap["timestamp_utc"],
@@ -391,13 +473,15 @@ def save_log(
                 snap["direction"],
                 snap["decision"],
                 snap["score"],
+                snap["signal_label"],
+                position_state,
                 snap.get("entry"),
                 snap.get("stop"),
                 snap.get("target1"),
                 snap.get("target2"),
                 snap.get("rr1"),
                 allocated_usd,
-                trade_status,
+                event_label,
                 pnl_usd,
                 bankroll_after,
                 json.dumps(snap.get("reasons", []), ensure_ascii=False),
@@ -406,19 +490,25 @@ def save_log(
         conn.commit()
 
 
-def fetch_recent_logs(limit: int = 60) -> List[Dict[str, Any]]:
+def fetch_ordered_logs(limit: int = 60) -> List[Dict[str, Any]]:
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             "SELECT * FROM signal_logs ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
 
-    out = []
+    items: List[Dict[str, Any]] = []
     for r in rows:
         item = dict(r)
         item["reasons"] = json.loads(item.pop("reasons_json"))
-        out.append(item)
-    return out
+        item["_ts"] = parse_utc_ts(item.get("timestamp_utc"))
+        items.append(item)
+
+    # Ordena por timestamp decrescente e, em caso de empate, por id decrescente
+    items.sort(key=lambda x: (x["_ts"], x["id"]), reverse=True)
+    for it in items:
+        it.pop("_ts", None)
+    return items
 
 
 # ---------------- INDICADORES EM PYTHON PURO ----------------
@@ -455,7 +545,6 @@ def calc_rsi(values: List[float], period: int = 14) -> float:
 def calc_bb_pct_b(
     values: List[float], period: int = BB_PERIOD, std_mult: float = BB_STD_DEV
 ) -> Optional[float]:
-    """Calcula Bollinger Bands %B = (Close - Lower) / (Upper - Lower)."""
     if len(values) < period:
         return None
     window = values[-period:]
@@ -469,8 +558,7 @@ def calc_bb_pct_b(
     band_width = upper - lower
     if band_width == 0.0:
         return 0.5
-    pct_b = (values[-1] - lower) / band_width
-    return round(pct_b, 2)
+    return round((values[-1] - lower) / band_width, 2)
 
 
 def calc_atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> float:
@@ -577,7 +665,6 @@ def evaluate_gold_setup(
 
     funding_pct = (float(asset_ctx.get("funding", 0.0)) * 100.0) if isinstance(asset_ctx, dict) else 0.0
 
-    # 1. Tendência (35 pts)
     close_1h = c1h["close"]
     ema21_1h = calc_ema(close_1h, 21)
     ema50_1h = calc_ema(close_1h, 50)
@@ -627,7 +714,6 @@ def evaluate_gold_setup(
 
     struct_1h, _ = market_structure(c1h["high"], c1h["low"], close_1h)
     struct_15m, breakout_15m = market_structure(high_15m, low_15m, close_15m)
-
     bb_pct_b_15m = calc_bb_pct_b(close_15m, BB_PERIOD, BB_STD_DEV)
     bb_pct_b_1h = calc_bb_pct_b(close_1h, BB_PERIOD, BB_STD_DEV)
 
@@ -671,7 +757,6 @@ def evaluate_gold_setup(
             reasons.append("Rompimento 15M")
     trend_score = min(35, trend_score)
 
-    # 2. Momentum + BB %b de apoio (sem trava)
     rsi_1h = calc_rsi(close_1h, 14)
     rsi_15m = calc_rsi(close_15m, 14)
     if len(vol_15m) > 22:
@@ -733,7 +818,6 @@ def evaluate_gold_setup(
 
     momentum_score = min(25, momentum_score)
 
-    # 3. Fluxo (20 pts)
     flow_score = 5 if spread_pct <= 0.02 else (2 if spread_pct <= 0.05 else 0)
     if direction == "LONG":
         if imbalance_top5_pct >= 10.0:
@@ -753,7 +837,6 @@ def evaluate_gold_setup(
             flow_score += 7
     flow_score = min(20, flow_score)
 
-    # 4. Risco (20 pts) — 1:2 (Stop 1 parte / Alvo 1 2 partes)
     atr_15m = max(calc_atr(high_15m, low_15m, close_15m, 14), price * 0.001)
     recent_low = min(low_15m[-16:]) if len(low_15m) >= 16 else min(low_15m)
     recent_high = max(high_15m[-16:]) if len(high_15m) >= 16 else max(high_15m)
@@ -792,9 +875,11 @@ def evaluate_gold_setup(
 
     if decision == "IGNORA":
         if direction == "NEUTRO":
-            reasons.append("Sem direção clara (NEUTRO)")
+            reasons.append("Sem força direcional (NEUTRO)")
         if total_score < MIN_SCORE:
             reasons.append(f"Score {total_score} < {MIN_SCORE}")
+
+    signal_label = f"{direction} {total_score}"
 
     return {
         "timestamp_utc": now_iso,
@@ -803,6 +888,7 @@ def evaluate_gold_setup(
         "direction": direction,
         "decision": decision,
         "score": total_score,
+        "signal_label": signal_label,
         "entry": entry if direction in ("LONG", "SHORT") else None,
         "stop": stop,
         "target1": target1,
@@ -864,14 +950,17 @@ async def scanner_loop() -> None:
 
                 snap = evaluate_gold_setup(active_coin, c1h, c15m, book_res, asset_ctx)
                 closed_pos = check_exit_open_position(snap["price"], snap["timestamp_utc"])
-                allocated_usd, trade_status, pnl_now, bankroll_now = process_rebalance_cycle(snap, closed_pos)
-                save_log(snap, allocated_usd, trade_status, pnl_now, bankroll_now)
+                allocated_usd, pos_state, event_label, pnl_now, bankroll_now = process_simulated_position(
+                    snap, closed_pos
+                )
+                save_log(snap, allocated_usd, pos_state, event_label, pnl_now, bankroll_now)
 
                 LATEST_STATE["status"] = "running"
                 LATEST_STATE["last_update"] = snap["timestamp_utc"]
                 LATEST_STATE["active_coin"] = active_coin
                 LATEST_STATE["error"] = None
                 LATEST_STATE["snapshot"] = snap
+                LATEST_STATE["last_action_label"] = event_label
         except Exception as exc:
             active_coin = None
             LATEST_STATE["status"] = "error"
@@ -893,8 +982,8 @@ def api_status() -> JSONResponse:
     return JSONResponse(
         {
             "state": LATEST_STATE,
-            "paper": get_paper_summary(current_px),
-            "logs": fetch_recent_logs(limit=60),
+            "paper": get_position_state_and_summary(current_px),
+            "logs": fetch_ordered_logs(limit=60),
         }
     )
 
@@ -907,15 +996,17 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gold Perp Scanner V4.2 — Rebalanceamento & BB %b</title>
+  <title>Gold Perp Scanner V4.3 — Simulação Estruturada</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #111317; color: #f2f4f8; margin: 0; padding: 16px; }
     .card { background: #1a1e26; border: 1px solid #2b313e; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; }
     .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 12px; }
     .long { background: #133826; color: #4ade80; }
     .short { background: #3b171d; color: #f87171; }
     .neutro { background: #2c313d; color: #cbd5e1; }
+    .state-open { background: #16324f; color: #7dd3fc; }
+    .state-closed { background: #292d36; color: #e2e8f0; }
     .win { color: #4ade80; font-weight: 700; }
     .loss { color: #f87171; font-weight: 700; }
     .warn { background: #3b2f13; color: #fbbf24; font-size: 12px; padding: 8px 12px; border-radius: 8px; }
@@ -930,32 +1021,32 @@ def dashboard() -> str:
   <div class="card">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
       <div>
-        <h2 style="margin:0;">GOLD PERP — SCANNER V4.2 (REBALANCEAMENTO + BB %b)</h2>
+        <h2 style="margin:0;">GOLD PERP — SCANNER V4.3 (SIMULAÇÃO ESTRUTURADA)</h2>
         <div id="meta-line" class="muted">Carregando...</div>
       </div>
-      <div class="warn">⚠️ PAPER TRADING — Nenhuma ordem real enviada</div>
+      <div class="warn">SIMULACAO_APENAS = True — Nenhuma ordem real enviada</div>
     </div>
   </div>
 
-  <div class="card" id="paper-box">Carregando banca simulada...</div>
-  <div class="card" id="main-signal">Aguardando leitura...</div>
+  <div class="card" id="paper-box">Carregando estado da posição simulada...</div>
+  <div class="card" id="main-signal">Aguardando sinal atual...</div>
 
   <div class="card">
-    <h3 style="margin-top:0;">Histórico de Sinais, Rebalanceamentos e Lucro/Perda</h3>
+    <h3 style="margin-top:0;">Histórico Ordenado (Sinal Atual vs. Estado da Posição Simulada)</h3>
     <div style="overflow-x:auto;">
       <table>
         <thead>
           <tr>
             <th>Hora (UTC)</th>
-            <th>Dir</th>
-            <th>Score</th>
+            <th>Sinal Atual</th>
+            <th>Estado Posição</th>
             <th>Preço</th>
             <th>Stop</th>
             <th>Alvo 1</th>
             <th>R/R</th>
             <th>Alocado</th>
-            <th>Status / Ordem de Teste</th>
-            <th>Lucro/Perda</th>
+            <th>Evento / Camada</th>
+            <th>PnL</th>
             <th>Banca</th>
             <th>Motivos</th>
           </tr>
@@ -987,11 +1078,17 @@ def dashboard() -> str:
           (st.error ? ` | Erro: ${st.error}` : '');
 
         const op = p.open_position;
+        const posState = p.position_state || 'SEM POSIÇÃO';
+        const posBadgeClass = posState === 'SIMULADA ABERTA' ? 'state-open' : 'state-closed';
         const opTxt = op
-          ? `${op.label} (#${op.rebalance_count}x | Médio $${Number(op.avg_entry_price).toFixed(2)} | Alvo $${Number(op.target1_price).toFixed(2)} | Stop $${Number(op.stop_price).toFixed(2)})`
-          : 'Nenhuma';
+          ? `${op.label} | Camadas: ${op.layer_count}/${p.max_cycle_entries || 3} | Médio $${Number(op.avg_entry_price).toFixed(2)} | Stop $${Number(op.stop_price).toFixed(2)} | Alvo 1 $${Number(op.target1_price).toFixed(2)}`
+          : 'Nenhuma posição simulada aberta';
 
         document.getElementById('paper-box').innerHTML = `
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+            <div><strong>Estado da Posição Simulada:</strong> <span class="pill ${posBadgeClass}">${posState}</span></div>
+            <div class="muted">Camadas máx/ciclo: ${p.max_cycle_entries || 3} | Execução real: DESLIGADA</div>
+          </div>
           <div class="grid">
             <div><div class="muted">Banca Inicial</div><strong>$${Number(p.initial_bankroll || 65).toFixed(2)}</strong></div>
             <div><div class="muted">Banca Atual</div><strong>$${Number(p.current_bankroll || 65).toFixed(2)}</strong></div>
@@ -1001,8 +1098,8 @@ def dashboard() -> str:
             <div><div class="muted">PnL Flutuante</div><strong>${fmtPnl(p.floating_pnl || 0)}</strong></div>
           </div>
           <div class="event-bar">
-            <strong>Posição Rebalanceada:</strong> ${opTxt}<br/>
-            <strong>Última Ação:</strong> ${p.last_event || 'Nenhuma ordem executada ainda'}
+            <strong>Detalhe da Posição:</strong> ${opTxt}<br/>
+            <strong>Último Evento:</strong> ${p.last_event || '-'}
           </div>
         `;
 
@@ -1014,15 +1111,16 @@ def dashboard() -> str:
             ? Number(m.bb_pct_b_15m).toFixed(2)
             : '-';
           document.getElementById('main-signal').innerHTML = `
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
               <div>
-                <span class="pill ${dirClass}">${icon} ${s.direction}</span>
+                <span class="muted" style="margin-right:6px;">Sinal Atual:</span>
+                <span class="pill ${dirClass}">${icon} ${s.signal_label || (s.direction + ' ' + s.score)}</span>
                 <strong style="font-size:20px; margin-left:8px;">$${Number(s.price).toFixed(2)}</strong>
               </div>
               <div><strong>Score: ${s.score}/100</strong> (${s.decision})</div>
             </div>
             <div class="grid" style="margin-bottom:8px;">
-              <div><div class="muted">Entrada Atual</div><strong>${s.entry ? '$' + Number(s.entry).toFixed(2) : '-'}</strong></div>
+              <div><div class="muted">Entrada Ref.</div><strong>${s.entry ? '$' + Number(s.entry).toFixed(2) : '-'}</strong></div>
               <div><div class="muted">Stop (1x)</div><strong>${s.stop ? '$' + Number(s.stop).toFixed(2) : '-'}</strong></div>
               <div><div class="muted">Alvo 1 (2x) / Alvo 2 (4x)</div><strong>${s.target1 ? '$' + Number(s.target1).toFixed(2) + ' / $' + Number(s.target2).toFixed(2) : '-'}</strong></div>
               <div><div class="muted">Risco/Retorno</div><strong>${s.rr1 ? '1:' + s.rr1 + ' / 1:' + s.rr2 : '-'}</strong></div>
@@ -1038,15 +1136,15 @@ def dashboard() -> str:
         const tbody = document.getElementById('logs-body');
         tbody.innerHTML = (data.logs || []).map(r => `
           <tr>
-            <td>${r.timestamp_utc.slice(11, 19)}</td>
-            <td>${r.direction}</td>
-            <td>${r.score}</td>
+            <td>${(r.timestamp_utc || '').slice(11, 19)}</td>
+            <td><strong>${r.signal_label || (r.direction + ' ' + r.score)}</strong></td>
+            <td>${r.position_state || '-'}</td>
             <td>$${Number(r.price).toFixed(2)}</td>
             <td>${r.stop_price ? '$' + Number(r.stop_price).toFixed(2) : '-'}</td>
             <td>${r.target1_price ? '$' + Number(r.target1_price).toFixed(2) : '-'}</td>
             <td>${r.rr_1 ? '1:' + r.rr_1 : '-'}</td>
             <td>${r.allocated_usd ? '$' + Number(r.allocated_usd).toFixed(2) : '-'}</td>
-            <td><strong>${r.trade_status || '-'}</strong></td>
+            <td><strong>${r.event_label || '-'}</strong></td>
             <td>${fmtPnl(r.pnl_usd)}</td>
             <td>${r.bankroll_after ? '$' + Number(r.bankroll_after).toFixed(2) : '-'}</td>
             <td class="muted wrap">${(r.reasons || []).join('; ')}</td>
