@@ -25,11 +25,11 @@ class BotConfig:
     symbol: str = "xyz:GOLD"
     dry_run: bool = True
     use_live_price_feed: bool = True
-    bankroll_usd: float = 65.0
+    bankroll_usd: float = 300.0
     max_leverage: float = 4.0
-    min_order_notional: float = 10.0
-    slice_notional: float = 10.50
-    max_open_slices: int = 24
+    min_order_notional: float = 15.0
+    slice_notional: float = 20.0
+    max_open_slices: int = 50
 
     grid_step_pct: float = 0.004
     take_profit_pct: float = 0.020
