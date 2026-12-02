@@ -678,7 +678,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="header">
       <div>
         <div class="title">Painel Robô Ouro — <span id="sym">xyz:GOLD</span> (Índice 80–100)</div>
-        <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">65.00</span> • Máx <span id="lev">4.0</span>x</div>
+        <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">300.00</span> • Máx <span id="lev">4.0</span>x</div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <span id="zone-badge" class="badge zone-wait">FORA DA FAIXA 80–100</span>
@@ -716,7 +716,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card">
         <div class="label">Exposição / Fatias Abertas</div>
         <div class="value" id="slices">0 / 24</div>
-        <div class="sub">Alocado: <span id="notional">$0.00 / $260.00</span></div>
+        <div class="sub">Alocado: <span id="notional">$0.00 / $1200.00</span></div>
       </div>
       <div class="card">
         <div class="label">Ciclos Executados</div>
