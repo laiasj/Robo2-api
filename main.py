@@ -35,7 +35,12 @@ class BotConfig:
     take_profit_pct: float = 0.020
     early_exit_min_profit_pct: float = 0.005
 
-    # Indicadores técnicos (sobre o histórico de amostras do robô)
+    # Faixa do índice composto (0 a 100; entrada liberada de 80 a 100)
+    entry_score_min: float = 80.0
+    entry_score_max: float = 100.0
+    require_score_for_entry: bool = True
+
+    # Indicadores técnicos
     ema_fast_period: int = 9
     ema_mid_period: int = 21
     bb_period: int = 20
@@ -70,6 +75,15 @@ class BotState:
     last_entry_ts: float = 0.0
     last_anchor_price: Optional[float] = None
     last_spread_pct: Optional[float] = None
+    composite_score: float = 0.0
+    score_breakdown: Dict[str, float] = field(
+        default_factory=lambda: {
+            "trend_35": 0.0,
+            "momentum_25": 0.0,
+            "flow_20": 0.0,
+            "risk_20": 0.0,
+        }
+    )
     last_indicators: Dict[str, Optional[float]] = field(
         default_factory=lambda: {
             "ema_fast": None,
@@ -153,6 +167,9 @@ class GoldDCAGridEngine:
     def round_trip_fee_usd(self, notional_usd: float) -> float:
         return notional_usd * self.cfg.fee_rate_per_side * 2.0
 
+    def score_in_entry_band(self) -> bool:
+        return self.cfg.entry_score_min <= self.state.composite_score <= self.cfg.entry_score_max
+
     def _post_info(self, payload: Dict[str, Any], timeout: float = 6.0) -> Any:
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -197,6 +214,75 @@ class GoldDCAGridEngine:
         ripple = math.cos(self._sim_step * 0.45) * 6.0
         return round(base_price + wave + ripple, 4)
 
+    def _compute_composite_score(
+        self,
+        ema_fast: Optional[float],
+        ema_mid: Optional[float],
+        bb_pct_b: Optional[float],
+        atr_pct: Optional[float],
+        spread_pct: Optional[float],
+    ) -> float:
+        hist = self.state.price_history
+        last_px = hist[-1]
+
+        # 1. Trend (0 a 35 pts)
+        trend_score = 18.0
+        if ema_fast is not None and ema_mid is not None and ema_mid > 0:
+            diff_pct = ((last_px - ema_mid) / ema_mid) * 100.0
+            if ema_fast >= ema_mid and diff_pct >= -0.8:
+                trend_score = 32.0
+            elif abs(diff_pct) <= 1.2:
+                trend_score = 26.0
+            else:
+                trend_score = 16.0
+
+        # 2. Momentum + Bollinger %B (0 a 25 pts)
+        mom_score = 12.0
+        if len(hist) >= 4:
+            short_slope = (last_px - hist[-4]) / hist[-4] * 100.0
+            if short_slope >= 0:
+                mom_score += 7.0
+            elif short_slope >= -0.5:
+                mom_score += 5.0
+        if bb_pct_b is not None:
+            # Zonas de respiro/reversão em grade (0.15 a 0.85) pontuam mais alto
+            if 0.15 <= bb_pct_b <= 0.85:
+                mom_score += 15.0
+            elif 0.0 <= bb_pct_b <= 1.0:
+                mom_score += 10.0
+            else:
+                mom_score += 6.0
+
+        # 3. Flow / Spread (0 a 20 pts)
+        if spread_pct is None:
+            flow_score = 15.0
+        elif spread_pct <= 0.02:
+            flow_score = 20.0
+        elif spread_pct <= 0.05:
+            flow_score = 16.0
+        else:
+            flow_score = 10.0
+
+        # 4. Risk / ATR (0 a 20 pts)
+        if atr_pct is None:
+            risk_score = 15.0
+        elif 0.005 <= atr_pct <= 0.35:
+            risk_score = 20.0
+        elif atr_pct <= 0.60:
+            risk_score = 15.0
+        else:
+            risk_score = 9.0
+
+        total = round(min(100.0, max(0.0, trend_score + mom_score + flow_score + risk_score)), 2)
+        self.state.score_breakdown = {
+            "trend_35": round(min(35.0, trend_score), 2),
+            "momentum_25": round(min(25.0, mom_score), 2),
+            "flow_20": round(min(20.0, flow_score), 2),
+            "risk_20": round(min(20.0, risk_score), 2),
+        }
+        self.state.composite_score = total
+        return total
+
     def _update_indicators(self, spread_pct: Optional[float]) -> bool:
         hist = self.state.price_history
         ema_fast = calc_ema(hist, self.cfg.ema_fast_period)
@@ -211,6 +297,8 @@ class GoldDCAGridEngine:
             "atr_pct": atr_pct,
             "spread_pct": spread_pct,
         }
+
+        self._compute_composite_score(ema_fast, ema_mid, bb_pct_b, atr_pct, spread_pct)
 
         if len(hist) < 6:
             return False
@@ -249,12 +337,14 @@ class GoldDCAGridEngine:
     def sync_existing_positions(self) -> None:
         if self.cfg.dry_run:
             logger.info(
-                "Modo DRY_RUN=True | Banca: $%.2f | Alavancagem máx: %.1fx ($%.2f) | Fatia: $%.2f | Máx fatias: %d",
+                "Modo DRY_RUN=True | Banca: $%.2f | Alavancagem máx: %.1fx ($%.2f) | Fatia: $%.2f | Máx fatias: %d | Faixa Índice: %.0f-%.0f",
                 self.cfg.bankroll_usd,
                 self.cfg.max_leverage,
                 self.max_notional_allowed,
                 self.cfg.slice_notional,
                 self.cfg.max_open_slices,
+                self.cfg.entry_score_min,
+                self.cfg.entry_score_max,
             )
         else:
             logger.warning("DRY_RUN=False — execução real habilitada.")
@@ -266,6 +356,9 @@ class GoldDCAGridEngine:
                 self.state.cash_pnl_usd,
                 abs(self.cfg.max_cycle_drawdown_usd),
             )
+            return False
+
+        if self.cfg.require_score_for_entry and not self.score_in_entry_band():
             return False
 
         if len(self.state.slices) >= self.cfg.max_open_slices:
@@ -306,7 +399,7 @@ class GoldDCAGridEngine:
 
         mode_tag = "SIM_BUY" if self.cfg.dry_run else "LIVE_BUY"
         msg = (
-            f"{mode_tag} #{s.slice_id} ({source}) @ {price:.4f} | "
+            f"{mode_tag} #{s.slice_id} ({source}) @ {price:.4f} | Índice: {self.state.composite_score:.1f}/100 | "
             f"Fatia: ${s.notional_usd:.2f} | Exposição: ${self.current_notional:.2f}/${self.max_notional_allowed:.2f} | "
             f"Abertas: {len(self.state.slices)}"
         )
@@ -408,6 +501,9 @@ def _create_bot_config() -> BotConfig:
         grid_step_pct=float(os.getenv("GRID_STEP_PCT", "0.004")),
         take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.020")),
         early_exit_min_profit_pct=float(os.getenv("EARLY_EXIT_MIN_PROFIT_PCT", "0.005")),
+        entry_score_min=float(os.getenv("ENTRY_SCORE_MIN", "80.0")),
+        entry_score_max=float(os.getenv("ENTRY_SCORE_MAX", "100.0")),
+        require_score_for_entry=os.getenv("REQUIRE_SCORE_FOR_ENTRY", "true").strip().lower() in ("1", "true", "yes", "on"),
         fee_rate_per_side=float(os.getenv("FEE_RATE_PER_SIDE", "0.0009")),
         min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.03")),
         cooldown_seconds=5 if fast_test else int(os.getenv("COOLDOWN_SECONDS", "20")),
@@ -418,7 +514,7 @@ def _create_bot_config() -> BotConfig:
     )
 
 
-app = FastAPI(title="Gold DCA + Grid Bot", version="1.2.0")
+app = FastAPI(title="Gold DCA + Grid Bot", version="1.3.0")
 
 config = _create_bot_config()
 engine = GoldDCAGridEngine(config)
@@ -489,6 +585,11 @@ async def status() -> Dict[str, Any]:
         "dry_run": config.dry_run,
         "last_price": last_price,
         "last_anchor_price": engine.state.last_anchor_price,
+        "composite_score": engine.state.composite_score,
+        "entry_score_min": config.entry_score_min,
+        "entry_score_max": config.entry_score_max,
+        "in_entry_band": engine.score_in_entry_band(),
+        "score_breakdown": engine.state.score_breakdown,
         "indicators": engine.state.last_indicators,
         "bankroll_usd": config.bankroll_usd,
         "max_leverage": config.max_leverage,
@@ -511,7 +612,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Painel Robô Ouro — xyz:GOLD DCA/Grid</title>
+  <title>Painel Robô Ouro — Índice 80–100 & DCA/Grid</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -520,7 +621,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: #e5e7eb;
       padding: 20px;
     }
-    .container { max-width: 1120px; margin: 0 auto; }
+    .container { max-width: 1140px; margin: 0 auto; }
     .header {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid #1f2937;
@@ -531,18 +632,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #064e3b; color: #6ee7b7; border: 1px solid #059669;
     }
     .badge.test { background: #1e3a8a; color: #93c5fd; border-color: #3b82f6; }
+    .badge.zone-on { background: #065f46; color: #a7f3d0; border-color: #10b981; }
+    .badge.zone-wait { background: #374151; color: #d1d5db; border-color: #4b5563; }
     .grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
       gap: 14px; margin-bottom: 18px;
     }
     .card {
       background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 15px;
+    }
+    .card.highlight {
+      border-color: #10b981; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25);
     }
     .label { font-size: 0.78rem; color: #9ca3af; margin-bottom: 6px; }
     .value { font-size: 1.35rem; font-weight: 700; color: #f9fafb; }
     .sub { font-size: 0.76rem; color: #6b7280; margin-top: 4px; }
     .pos { color: #34d399; }
     .neg { color: #f87171; }
+    .bar-wrap {
+      width: 100%; height: 12px; background: #1f2937; border-radius: 999px;
+      position: relative; overflow: hidden; margin-top: 10px;
+    }
+    .bar-fill {
+      height: 100%; background: linear-gradient(90deg, #3b82f6, #10b981);
+      transition: width 0.3s ease;
+    }
     .section {
       background: #111827; border: 1px solid #1f2937; border-radius: 12px;
       padding: 16px; margin-bottom: 18px;
@@ -563,11 +677,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="container">
     <div class="header">
       <div>
-        <div class="title">Painel Robô Ouro — <span id="sym">xyz:GOLD</span> (DCA + Grid)</div>
+        <div class="title">Painel Robô Ouro — <span id="sym">xyz:GOLD</span> (Índice 80–100)</div>
         <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">65.00</span> • Máx <span id="lev">4.0</span>x</div>
       </div>
-      <div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <span id="zone-badge" class="badge zone-wait">FORA DA FAIXA 80–100</span>
         <span id="mode-badge" class="badge test">MODO TESTE (DRY_RUN)</span>
+      </div>
+    </div>
+
+    <div class="section" id="score-box">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
+        <h2>Índice Composto de Entrada (Faixa Alvo: <span id="band-range">80–100</span>)</h2>
+        <div class="value" id="score-val">0.0 / 100</div>
+      </div>
+      <div class="bar-wrap">
+        <div class="bar-fill" id="score-bar" style="width: 0%;"></div>
+      </div>
+      <div class="sub" style="margin-top:8px;">
+        Trend: <strong id="b-trend">0</strong>/35 •
+        Momentum: <strong id="b-mom">0</strong>/25 •
+        Flow: <strong id="b-flow">0</strong>/20 •
+        Risk: <strong id="b-risk">0</strong>/20
       </div>
     </div>
 
@@ -650,6 +781,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('sym').textContent = d.symbol;
         document.getElementById('bankroll').textContent = Number(d.bankroll_usd).toFixed(2);
         document.getElementById('lev').textContent = Number(d.max_leverage).toFixed(1);
+        document.getElementById('band-range').textContent = `${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)}`;
+
+        const score = Number(d.composite_score || 0);
+        document.getElementById('score-val').textContent = `${score.toFixed(1)} / 100`;
+        document.getElementById('score-bar').style.width = `${Math.max(0, Math.min(100, score))}%`;
+
+        const bd = d.score_breakdown || {};
+        document.getElementById('b-trend').textContent = Number(bd.trend_35 || 0).toFixed(1);
+        document.getElementById('b-mom').textContent = Number(bd.momentum_25 || 0).toFixed(1);
+        document.getElementById('b-flow').textContent = Number(bd.flow_20 || 0).toFixed(1);
+        document.getElementById('b-risk').textContent = Number(bd.risk_20 || 0).toFixed(1);
+
+        const zoneBadge = document.getElementById('zone-badge');
+        const scoreBox = document.getElementById('score-box');
+        if (d.in_entry_band) {
+          zoneBadge.textContent = 'ZONA DE ENTRADA (80–100)';
+          zoneBadge.className = 'badge zone-on';
+          scoreBox.className = 'section highlight';
+        } else {
+          zoneBadge.textContent = `ÍNDICE ${score.toFixed(0)} (ALVO 80–100)`;
+          zoneBadge.className = 'badge zone-wait';
+          scoreBox.className = 'section';
+        }
 
         const badge = document.getElementById('mode-badge');
         if (d.dry_run) {
