@@ -707,6 +707,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="label">Preço Atual (Hyperliquid)</div>
         <div class="value" id="price">—</div>
         <div class="sub">Âncora grid: <span id="anchor">—</span></div>
+        <div class="sub">Distância p/ degrau (0.40%): <span id="grid-step-dist">--</span></div>
       </div>
       <div class="card">
         <div class="label">PnL Líquido Realizado</div>
@@ -715,7 +716,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div class="card">
         <div class="label">Exposição / Fatias Abertas</div>
-        <div class="value" id="slices">0 / 24</div>
+        <div class="value" id="slices">0 / 50</div>
         <div class="sub">Alocado: <span id="notional">$0.00 / $1200.00</span></div>
       </div>
       <div class="card">
@@ -782,7 +783,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('bankroll').textContent = Number(d.bankroll_usd).toFixed(2);
         document.getElementById('lev').textContent = Number(d.max_leverage).toFixed(1);
         document.getElementById('band-range').textContent = `${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)}`;
-
+        const p = Number(d.price);
+        const a = Number(d.anchor_price ?? d.anchor);
+        const stepPct = Number(d.grid_step_pct ?? d.config?.grid_step_pct ?? 0.004) * 100;
+        const stepEl = document.getElementById('grid-step-dist');
+        if (stepEl) {
+          if (p > 0 && a > 0) {
+            const dropPct = ((a - p) / a) * 100;
+            const remainingPct = stepPct - dropPct;
+            const targetPrice = a * (1 - stepPct / 100);
+            stepEl.textContent = remainingPct <= 0
+              ? `GATILHO ATINGIDO (${dropPct.toFixed(3)}% / alvo $${targetPrice.toFixed(2)})`
+              : `queda ${dropPct.toFixed(3)}% (falta ${remainingPct.toFixed(3)}% • alvo ~$${targetPrice.toFixed(2)})`;
+          } else {
+            stepEl.textContent = '--';
+          }
+        }
         const score = Number(d.composite_score || 0);
         document.getElementById('score-val').textContent = `${score.toFixed(1)} / 100`;
         document.getElementById('score-bar').style.width = `${Math.max(0, Math.min(100, score))}%`;
