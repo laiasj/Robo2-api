@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 logging.basicConfig(
     level=logging.INFO,
@@ -336,10 +337,7 @@ def _create_bot_config() -> BotConfig:
     )
 
 
-app = FastAPI(
-    title="Gold DCA + Grid Bot API",
-    version="1.0.0",
-)
+app = FastAPI(title="Gold DCA + Grid Bot", version="1.1.0")
 
 config = _create_bot_config()
 engine = GoldDCAGridEngine(config)
@@ -372,10 +370,38 @@ async def on_startup() -> None:
     ensure_engine_started()
 
 
-@app.get("/")
-async def home() -> Dict[str, Any]:
+@app.get("/health")
+async def health() -> Dict[str, Any]:
+    ensure_engine_started()
+    return {"ok": True, "worker_alive": bool(_worker_thread and _worker_thread.is_alive())}
+
+
+@app.get("/status")
+@app.get("/api/status")
+async def status() -> Dict[str, Any]:
     ensure_engine_started()
     last_price = engine.state.price_history[-1] if engine.state.price_history else None
+    slices_snapshot = []
+    unrealized_gross_usd = 0.0
+    unrealized_net_usd = 0.0
+
+    for s in engine.state.slices:
+        gross_pct = ((last_price - s.entry_price) / s.entry_price) if last_price else 0.0
+        gross_usd = s.notional_usd * gross_pct
+        fee_usd = engine.round_trip_fee_usd(s.notional_usd)
+        net_usd = gross_usd - fee_usd
+        unrealized_gross_usd += gross_usd
+        unrealized_net_usd += net_usd
+        slices_snapshot.append(
+            {
+                "slice_id": s.slice_id,
+                "entry_price": s.entry_price,
+                "notional_usd": s.notional_usd,
+                "gross_pct": round(gross_pct * 100, 3),
+                "net_usd": round(net_usd, 4),
+            }
+        )
+
     return {
         "service": "online",
         "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
@@ -383,49 +409,208 @@ async def home() -> Dict[str, Any]:
         "symbol": config.symbol,
         "dry_run": config.dry_run,
         "last_price": last_price,
+        "last_anchor_price": engine.state.last_anchor_price,
         "bankroll_usd": config.bankroll_usd,
         "max_leverage": config.max_leverage,
         "current_notional_usd": round(engine.current_notional, 2),
         "max_notional_usd": round(engine.max_notional_allowed, 2),
-        "open_slices": len(engine.state.slices),
-        "max_open_slices": config.max_open_slices,
-        "total_buys": engine.state.total_buys,
-        "total_sells": engine.state.total_sells,
-        "realized_fees_usd": round(engine.state.realized_fees_usd, 4),
-        "cash_pnl_usd": round(engine.state.cash_pnl_usd, 4),
-    }
-
-
-@app.get("/health")
-async def health() -> Dict[str, Any]:
-    ensure_engine_started()
-    return {
-        "ok": True,
-        "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
-    }
-
-
-@app.get("/status")
-async def status() -> Dict[str, Any]:
-    ensure_engine_started()
-    slices_snapshot = [
-        {
-            "slice_id": s.slice_id,
-            "entry_price": s.entry_price,
-            "notional_usd": s.notional_usd,
-            "peak_pnl_pct": round(s.peak_pnl_pct * 100, 3),
-        }
-        for s in engine.state.slices
-    ]
-    return {
-        "symbol": config.symbol,
-        "dry_run": config.dry_run,
-        "last_anchor_price": engine.state.last_anchor_price,
         "open_slices_count": len(slices_snapshot),
+        "max_open_slices": config.max_open_slices,
         "open_slices": slices_snapshot,
         "total_buys": engine.state.total_buys,
         "total_sells": engine.state.total_sells,
         "realized_fees_usd": round(engine.state.realized_fees_usd, 4),
         "cash_pnl_usd": round(engine.state.cash_pnl_usd, 4),
-        "recent_events": engine.state.recent_events[-30:],
+        "unrealized_net_usd": round(unrealized_net_usd, 4),
+        "recent_events": list(reversed(engine.state.recent_events[-30:])),
     }
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Painel Robô Ouro — xyz:GOLD DCA/Grid</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b0f17;
+      color: #e5e7eb;
+      padding: 20px;
+    }
+    .container { max-width: 1100px; margin: 0 auto; }
+    .header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid #1f2937;
+    }
+    .title { font-size: 1.35rem; font-weight: 700; color: #f9fafb; }
+    .badge {
+      padding: 5px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 600;
+      background: #064e3b; color: #6ee7b7; border: 1px solid #059669;
+    }
+    .badge.test { background: #1e3a8a; color: #93c5fd; border-color: #3b82f6; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px; margin-bottom: 22px;
+    }
+    .card {
+      background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px;
+    }
+    .label { font-size: 0.8rem; color: #9ca3af; margin-bottom: 6px; }
+    .value { font-size: 1.45rem; font-weight: 700; color: #f9fafb; }
+    .sub { font-size: 0.78rem; color: #6b7280; margin-top: 4px; }
+    .pos { color: #34d399; }
+    .neg { color: #f87171; }
+    .section {
+      background: #111827; border: 1px solid #1f2937; border-radius: 12px;
+      padding: 16px; margin-bottom: 18px;
+    }
+    .section h2 { font-size: 1rem; margin-bottom: 12px; color: #d1d5db; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #1f2937; }
+    th { color: #9ca3af; font-weight: 600; }
+    .logs {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem; background: #090d14; border-radius: 8px; padding: 12px;
+      max-height: 280px; overflow-y: auto; line-height: 1.55;
+    }
+    .log-line { padding: 3px 0; border-bottom: 1px solid #111827; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <div class="title">Painel Robô Ouro — <span id="sym">xyz:GOLD</span> (DCA + Grid)</div>
+        <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">65.00</span> • Máx <span id="lev">4.0</span>x</div>
+      </div>
+      <div>
+        <span id="mode-badge" class="badge test">MODO TESTE (DRY_RUN)</span>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Preço Atual (Hyperliquid)</div>
+        <div class="value" id="price">—</div>
+        <div class="sub">Âncora grid: <span id="anchor">—</span></div>
+      </div>
+      <div class="card">
+        <div class="label">PnL Líquido Realizado</div>
+        <div class="value" id="pnl">$0.00</div>
+        <div class="sub">Taxas descontadas: <span id="fees">$0.0000</span></div>
+      </div>
+      <div class="card">
+        <div class="label">Exposição / Fatias Abertas</div>
+        <div class="value" id="slices">0 / 24</div>
+        <div class="sub">Alocado: <span id="notional">$0.00 / $260.00</span></div>
+      </div>
+      <div class="card">
+        <div class="label">Ciclos Executados</div>
+        <div class="value" id="cycles">0C / 0V</div>
+        <div class="sub">PnL aberto líquido: <span id="unrealized">$0.00</span></div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Fatias Abertas no Grid</h2>
+      <table>
+        <thead>
+          <tr>
+            <th># Fatia</th>
+            <th>Preço Entrada</th>
+            <th>Tamanho</th>
+            <th>Variação Bruta</th>
+            <th>Resultado Líquido (c/ taxa)</th>
+          </tr>
+        </thead>
+        <tbody id="slices-body">
+          <tr><td colspan="5" style="color:#6b7280;">Nenhuma fatia aberta no momento.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>Histórico Recente de Execuções</h2>
+      <div class="logs" id="logs">Carregando eventos...</div>
+    </div>
+  </div>
+
+  <script>
+    async function refreshDashboard() {
+      try {
+        const res = await fetch('/api/status');
+        const d = await res.json();
+
+        document.getElementById('sym').textContent = d.symbol;
+        document.getElementById('bankroll').textContent = Number(d.bankroll_usd).toFixed(2);
+        document.getElementById('lev').textContent = Number(d.max_leverage).toFixed(1);
+
+        const badge = document.getElementById('mode-badge');
+        if (d.dry_run) {
+          badge.textContent = 'MODO TESTE (DRY_RUN)';
+          badge.className = 'badge test';
+        } else {
+          badge.textContent = 'AO VIVO (REAL)';
+          badge.className = 'badge';
+        }
+
+        document.getElementById('price').textContent = d.last_price ? '$' + Number(d.last_price).toFixed(2) : '—';
+        document.getElementById('anchor').textContent = d.last_anchor_price ? '$' + Number(d.last_anchor_price).toFixed(2) : '—';
+
+        const pnlEl = document.getElementById('pnl');
+        const pnlVal = Number(d.cash_pnl_usd);
+        pnlEl.textContent = (pnlVal >= 0 ? '+$' : '-$') + Math.abs(pnlVal).toFixed(2);
+        pnlEl.className = 'value ' + (pnlVal >= 0 ? 'pos' : 'neg');
+
+        document.getElementById('fees').textContent = '-$' + Number(d.realized_fees_usd).toFixed(4);
+        document.getElementById('slices').textContent = `${d.open_slices_count} / ${d.max_open_slices}`;
+        document.getElementById('notional').textContent = `$${Number(d.current_notional_usd).toFixed(2)} / $${Number(d.max_notional_usd).toFixed(2)}`;
+        document.getElementById('cycles').textContent = `${d.total_buys}C / ${d.total_sells}V`;
+
+        const unEl = document.getElementById('unrealized');
+        const unVal = Number(d.unrealized_net_usd);
+        unEl.textContent = (unVal >= 0 ? '+$' : '-$') + Math.abs(unVal).toFixed(2);
+        unEl.className = unVal >= 0 ? 'pos' : 'neg';
+
+        const tbody = document.getElementById('slices-body');
+        if (!d.open_slices || d.open_slices.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" style="color:#6b7280;">Nenhuma fatia aberta no momento.</td></tr>';
+        } else {
+          tbody.innerHTML = d.open_slices.map(s => {
+            const cls = s.net_usd >= 0 ? 'pos' : 'neg';
+            return `<tr>
+              <td>#${s.slice_id}</td>
+              <td>$${Number(s.entry_price).toFixed(2)}</td>
+              <td>$${Number(s.notional_usd).toFixed(2)}</td>
+              <td class="${cls}">${s.gross_pct >= 0 ? '+' : ''}${Number(s.gross_pct).toFixed(2)}%</td>
+              <td class="${cls}">${s.net_usd >= 0 ? '+$' : '-$'}${Math.abs(s.net_usd).toFixed(4)}</td>
+            </tr>`;
+          }).join('');
+        }
+
+        const logsEl = document.getElementById('logs');
+        if (!d.recent_events || d.recent_events.length === 0) {
+          logsEl.innerHTML = '<div class="log-line">Aguardando primeira movimentação do grid...</div>';
+        } else {
+          logsEl.innerHTML = d.recent_events.map(e => `<div class="log-line">${e}</div>`).join('');
+        }
+      } catch (err) {
+        console.error('Erro ao atualizar painel:', err);
+      }
+    }
+
+    refreshDashboard();
+    setInterval(refreshDashboard, 5000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard() -> HTMLResponse:
+    ensure_engine_started()
+    return HTMLResponse(content=DASHBOARD_HTML)
