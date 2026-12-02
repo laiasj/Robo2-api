@@ -783,22 +783,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('bankroll').textContent = Number(d.bankroll_usd).toFixed(2);
         document.getElementById('lev').textContent = Number(d.max_leverage).toFixed(1);
         document.getElementById('band-range').textContent = `${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)}`;
-        const p = Number(d.price);
-        const a = Number(d.anchor_price ?? d.anchor);
-        const stepPct = Number(d.grid_step_pct ?? d.config?.grid_step_pct ?? 0.004) * 100;
-        const stepEl = document.getElementById('grid-step-dist');
-        if (stepEl) {
-          if (p > 0 && a > 0) {
-            const dropPct = ((a - p) / a) * 100;
-            const remainingPct = stepPct - dropPct;
-            const targetPrice = a * (1 - stepPct / 100);
-            stepEl.textContent = remainingPct <= 0
-              ? `GATILHO ATINGIDO (${dropPct.toFixed(3)}% / alvo $${targetPrice.toFixed(2)})`
-              : `queda ${dropPct.toFixed(3)}% (falta ${remainingPct.toFixed(3)}% • alvo ~$${targetPrice.toFixed(2)})`;
-          } else {
-            stepEl.textContent = '--';
-          }
-        }
+        
         const score = Number(d.composite_score || 0);
         document.getElementById('score-val').textContent = `${score.toFixed(1)} / 100`;
         document.getElementById('score-bar').style.width = `${Math.max(0, Math.min(100, score))}%`;
@@ -847,6 +832,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         pnlEl.className = 'value ' + (pnlVal >= 0 ? 'pos' : 'neg');
 
         document.getElementById('fees').textContent = '-$' + Number(d.realized_fees_usd).toFixed(4);
+                const p = Number(d.last_price);
+        const a = Number(d.last_anchor_price);
+        const stepPct = Number(d.grid_step_pct ?? d.config?.grid_step_pct ?? 0.004) * 100;
+        const stepEl = document.getElementById('grid-step-dist');
+        if (stepEl) {
+          if (p > 0 && a > 0) {
+            const dropPct = ((a - p) / a) * 100;
+            const remainingPct = stepPct - dropPct;
+            const targetPrice = a * (1 - stepPct / 100);
+            stepEl.textContent = remainingPct <= 0
+              ? `GATILHO ATINGIDO (${dropPct.toFixed(3)}% / alvo $${targetPrice.toFixed(2)})`
+              : `queda ${dropPct.toFixed(3)}% (falta ${remainingPct.toFixed(3)}% • alvo ~$${targetPrice.toFixed(2)})`;
+          } else {
+            stepEl.textContent = '--';
+          }
+        }
         document.getElementById('slices').textContent = `${d.open_slices_count} / ${d.max_open_slices}`;
         document.getElementById('notional').textContent = `$${Number(d.current_notional_usd).toFixed(2)} / $${Number(d.max_notional_usd).toFixed(2)}`;
         document.getElementById('cycles').textContent = `${d.total_buys}C / ${d.total_sells}V`;
