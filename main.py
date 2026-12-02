@@ -35,6 +35,13 @@ class BotConfig:
     take_profit_pct: float = 0.020
     early_exit_min_profit_pct: float = 0.005
 
+    # Indicadores técnicos (sobre o histórico de amostras do robô)
+    ema_fast_period: int = 9
+    ema_mid_period: int = 21
+    bb_period: int = 20
+    bb_std_mult: float = 2.0
+    atr_period: int = 14
+
     fee_rate_per_side: float = 0.0009
     min_net_profit_per_slice_usd: float = 0.03
 
@@ -42,7 +49,7 @@ class BotConfig:
     max_cycle_drawdown_usd: float = 4.50
     loop_sleep_seconds: int = 5
     max_history_items: int = 200
-    max_price_history: int = 200
+    max_price_history: int = 250
 
 
 @dataclass
@@ -62,11 +69,21 @@ class BotState:
     total_sells: int = 0
     last_entry_ts: float = 0.0
     last_anchor_price: Optional[float] = None
+    last_spread_pct: Optional[float] = None
+    last_indicators: Dict[str, Optional[float]] = field(
+        default_factory=lambda: {
+            "ema_fast": None,
+            "ema_mid": None,
+            "bb_percent_b": None,
+            "atr_pct": None,
+            "spread_pct": None,
+        }
+    )
     slices: List[GridSlice] = field(default_factory=list)
     price_history: List[float] = field(default_factory=list)
     recent_events: List[str] = field(default_factory=list)
 
-    def record_price(self, price: float, max_prices: int = 200) -> None:
+    def record_price(self, price: float, max_prices: int = 250) -> None:
         self.price_history.append(price)
         if len(self.price_history) > max_prices:
             del self.price_history[:-max_prices]
@@ -75,6 +92,47 @@ class BotState:
         self.recent_events.append(msg)
         if len(self.recent_events) > max_items:
             del self.recent_events[:-max_items]
+
+
+def calc_ema(values: List[float], period: int) -> Optional[float]:
+    if not values or period <= 0:
+        return None
+    if len(values) < period:
+        return round(sum(values) / len(values), 4)
+    k = 2.0 / (period + 1.0)
+    ema = values[0]
+    for v in values[1:]:
+        ema = v * k + ema * (1.0 - k)
+    return round(ema, 4)
+
+
+def calc_bollinger_percent_b(values: List[float], period: int, std_mult: float) -> Optional[float]:
+    if len(values) < period:
+        return None
+    window = values[-period:]
+    mean = sum(window) / period
+    variance = sum((x - mean) ** 2 for x in window) / period
+    std = math.sqrt(variance)
+    if std == 0:
+        return 0.5
+    upper = mean + std_mult * std
+    lower = mean - std_mult * std
+    band_width = upper - lower
+    if band_width == 0:
+        return 0.5
+    return round((values[-1] - lower) / band_width, 4)
+
+
+def calc_atr_pct(values: List[float], period: int) -> Optional[float]:
+    if len(values) < 2:
+        return None
+    diffs = [abs(values[i] - values[i - 1]) for i in range(1, len(values))]
+    window = diffs[-period:] if len(diffs) >= period else diffs
+    atr = sum(window) / len(window)
+    last_px = values[-1]
+    if last_px <= 0:
+        return None
+    return round((atr / last_px) * 100.0, 4)
 
 
 class GoldDCAGridEngine:
@@ -106,7 +164,7 @@ class GoldDCAGridEngine:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def fetch_hyperliquid_mid_price(self) -> Optional[float]:
+    def fetch_hyperliquid_book_data(self) -> Optional[Dict[str, float]]:
         try:
             book = self._post_info({"type": "l2Book", "coin": self.cfg.symbol})
             if not isinstance(book, dict):
@@ -122,7 +180,12 @@ class GoldDCAGridEngine:
             best_ask = float(asks[0]["px"])
             if best_bid <= 0 or best_ask <= 0:
                 return None
-            return round((best_bid + best_ask) / 2.0, 4)
+            mid = (best_bid + best_ask) / 2.0
+            spread_pct = ((best_ask - best_bid) / mid) * 100.0
+            return {
+                "price": round(mid, 4),
+                "spread_pct": round(spread_pct, 4),
+            }
         except Exception as exc:
             logger.debug("Falha ao consultar l2Book (%s): %s", self.cfg.symbol, exc)
             return None
@@ -134,30 +197,48 @@ class GoldDCAGridEngine:
         ripple = math.cos(self._sim_step * 0.45) * 6.0
         return round(base_price + wave + ripple, 4)
 
-    def _detect_momentum_turning_down(self) -> bool:
+    def _update_indicators(self, spread_pct: Optional[float]) -> bool:
         hist = self.state.price_history
+        ema_fast = calc_ema(hist, self.cfg.ema_fast_period)
+        ema_mid = calc_ema(hist, self.cfg.ema_mid_period)
+        bb_pct_b = calc_bollinger_percent_b(hist, self.cfg.bb_period, self.cfg.bb_std_mult)
+        atr_pct = calc_atr_pct(hist, self.cfg.atr_period)
+
+        self.state.last_indicators = {
+            "ema_fast": ema_fast,
+            "ema_mid": ema_mid,
+            "bb_percent_b": bb_pct_b,
+            "atr_pct": atr_pct,
+            "spread_pct": spread_pct,
+        }
+
         if len(hist) < 6:
             return False
         recent_avg = sum(hist[-3:]) / 3.0
         prev_avg = sum(hist[-6:-3]) / 3.0
-        return recent_avg < prev_avg
+        ema_bearish = (ema_fast is not None and ema_mid is not None and ema_fast < ema_mid)
+        return (recent_avg < prev_avg) and ema_bearish
 
     def get_market_state(self) -> Dict[str, Any]:
         price: Optional[float] = None
+        spread_pct: Optional[float] = None
         source = "simulado"
 
         if self.cfg.use_live_price_feed:
-            live_px = self.fetch_hyperliquid_mid_price()
-            if live_px is not None:
-                price = live_px
+            live = self.fetch_hyperliquid_book_data()
+            if live is not None:
+                price = live["price"]
+                spread_pct = live["spread_pct"]
                 source = "hyperliquid_l2"
 
         if price is None:
             price = self.fetch_simulated_price()
+            spread_pct = None
             source = "simulado"
 
+        self.state.last_spread_pct = spread_pct
         self.state.record_price(price, self.cfg.max_price_history)
-        turning_down = self._detect_momentum_turning_down()
+        turning_down = self._update_indicators(spread_pct)
 
         return {
             "price": price,
@@ -333,11 +414,11 @@ def _create_bot_config() -> BotConfig:
         max_cycle_drawdown_usd=float(os.getenv("MAX_CYCLE_DRAWDOWN_USD", "4.50")),
         loop_sleep_seconds=1 if fast_test else int(os.getenv("LOOP_SLEEP_SECONDS", "5")),
         max_history_items=int(os.getenv("MAX_HISTORY_ITEMS", "200")),
-        max_price_history=int(os.getenv("MAX_PRICE_HISTORY", "200")),
+        max_price_history=int(os.getenv("MAX_PRICE_HISTORY", "250")),
     )
 
 
-app = FastAPI(title="Gold DCA + Grid Bot", version="1.1.0")
+app = FastAPI(title="Gold DCA + Grid Bot", version="1.2.0")
 
 config = _create_bot_config()
 engine = GoldDCAGridEngine(config)
@@ -382,7 +463,6 @@ async def status() -> Dict[str, Any]:
     ensure_engine_started()
     last_price = engine.state.price_history[-1] if engine.state.price_history else None
     slices_snapshot = []
-    unrealized_gross_usd = 0.0
     unrealized_net_usd = 0.0
 
     for s in engine.state.slices:
@@ -390,7 +470,6 @@ async def status() -> Dict[str, Any]:
         gross_usd = s.notional_usd * gross_pct
         fee_usd = engine.round_trip_fee_usd(s.notional_usd)
         net_usd = gross_usd - fee_usd
-        unrealized_gross_usd += gross_usd
         unrealized_net_usd += net_usd
         slices_snapshot.append(
             {
@@ -410,6 +489,7 @@ async def status() -> Dict[str, Any]:
         "dry_run": config.dry_run,
         "last_price": last_price,
         "last_anchor_price": engine.state.last_anchor_price,
+        "indicators": engine.state.last_indicators,
         "bankroll_usd": config.bankroll_usd,
         "max_leverage": config.max_leverage,
         "current_notional_usd": round(engine.current_notional, 2),
@@ -440,7 +520,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: #e5e7eb;
       padding: 20px;
     }
-    .container { max-width: 1100px; margin: 0 auto; }
+    .container { max-width: 1120px; margin: 0 auto; }
     .header {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid #1f2937;
@@ -452,15 +532,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .badge.test { background: #1e3a8a; color: #93c5fd; border-color: #3b82f6; }
     .grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 14px; margin-bottom: 22px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px; margin-bottom: 18px;
     }
     .card {
-      background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px;
+      background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 15px;
     }
-    .label { font-size: 0.8rem; color: #9ca3af; margin-bottom: 6px; }
-    .value { font-size: 1.45rem; font-weight: 700; color: #f9fafb; }
-    .sub { font-size: 0.78rem; color: #6b7280; margin-top: 4px; }
+    .label { font-size: 0.78rem; color: #9ca3af; margin-bottom: 6px; }
+    .value { font-size: 1.35rem; font-weight: 700; color: #f9fafb; }
+    .sub { font-size: 0.76rem; color: #6b7280; margin-top: 4px; }
     .pos { color: #34d399; }
     .neg { color: #f87171; }
     .section {
@@ -474,7 +554,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .logs {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 0.8rem; background: #090d14; border-radius: 8px; padding: 12px;
-      max-height: 280px; overflow-y: auto; line-height: 1.55;
+      max-height: 260px; overflow-y: auto; line-height: 1.55;
     }
     .log-line { padding: 3px 0; border-bottom: 1px solid #111827; }
   </style>
@@ -511,6 +591,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="label">Ciclos Executados</div>
         <div class="value" id="cycles">0C / 0V</div>
         <div class="sub">PnL aberto líquido: <span id="unrealized">$0.00</span></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">EMA Rápida (9) / Média (21)</div>
+        <div class="value" id="emas">—</div>
+        <div class="sub">Leitura de tendência curta</div>
+      </div>
+      <div class="card">
+        <div class="label">Bollinger %B (20, 2.0)</div>
+        <div class="value" id="bbb">—</div>
+        <div class="sub">Posição nas bandas (0=inf, 1=sup)</div>
+      </div>
+      <div class="card">
+        <div class="label">ATR % (14)</div>
+        <div class="value" id="atr">—</div>
+        <div class="sub">Volatilidade média recente</div>
+      </div>
+      <div class="card">
+        <div class="label">Spread Livro L2</div>
+        <div class="value" id="spread">—</div>
+        <div class="sub">Diferença bid/ask na Hyperliquid</div>
       </div>
     </div>
 
@@ -559,6 +662,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         document.getElementById('price').textContent = d.last_price ? '$' + Number(d.last_price).toFixed(2) : '—';
         document.getElementById('anchor').textContent = d.last_anchor_price ? '$' + Number(d.last_anchor_price).toFixed(2) : '—';
+
+        const ind = d.indicators || {};
+        const emaF = ind.ema_fast != null ? Number(ind.ema_fast).toFixed(2) : '—';
+        const emaM = ind.ema_mid != null ? Number(ind.ema_mid).toFixed(2) : '—';
+        document.getElementById('emas').textContent = `${emaF} / ${emaM}`;
+        document.getElementById('bbb').textContent = ind.bb_percent_b != null ? Number(ind.bb_percent_b).toFixed(2) : '—';
+        document.getElementById('atr').textContent = ind.atr_pct != null ? Number(ind.atr_pct).toFixed(4) + '%' : '—';
+        document.getElementById('spread').textContent = ind.spread_pct != null ? Number(ind.spread_pct).toFixed(4) + '%' : '—';
 
         const pnlEl = document.getElementById('pnl');
         const pnlVal = Number(d.cash_pnl_usd);
@@ -611,6 +722,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 
 @app.get("/", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
 async def dashboard() -> HTMLResponse:
     ensure_engine_started()
     return HTMLResponse(content=DASHBOARD_HTML)
