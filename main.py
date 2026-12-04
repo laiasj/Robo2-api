@@ -31,7 +31,7 @@ class BotConfig:
     slice_notional: float = 20.0
     max_open_slices: int = 50
 
-    grid_step_pct: float = 0.004
+    grid_step_pct: float = 0.001
     take_profit_pct: float = 0.020
     early_exit_min_profit_pct: float = 0.005
 
