@@ -11,6 +11,28 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
+try:
+    import fastapi.telemetry._asgi as _fastapi_telemetry_asgi  # type: ignore
+
+    _orig_get_logger = getattr(_fastapi_telemetry_asgi, "_logs", None)
+    if _orig_get_logger is not None and hasattr(_orig_get_logger, "get_logger"):
+        _raw_get_logger = _orig_get_logger.get_logger
+
+        def _safe_get_logger(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return _raw_get_logger(*args, **kwargs)
+            except TypeError:
+                if args:
+                    try:
+                        return _raw_get_logger(args[0])
+                    except Exception:
+                        pass
+                return logging.getLogger(str(args[0]) if args else "fastapi")
+
+        _orig_get_logger.get_logger = _safe_get_logger
+except Exception:
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
