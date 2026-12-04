@@ -35,12 +35,10 @@ class BotConfig:
     take_profit_pct: float = 0.020
     early_exit_min_profit_pct: float = 0.005
 
-    # Faixa do índice composto (0 a 100; entrada liberada de 80 a 100)
     entry_score_min: float = 80.0
     entry_score_max: float = 100.0
     require_score_for_entry: bool = True
 
-    # Indicadores técnicos
     ema_fast_period: int = 9
     ema_mid_period: int = 21
     bb_period: int = 20
@@ -48,10 +46,10 @@ class BotConfig:
     atr_period: int = 14
 
     fee_rate_per_side: float = 0.0009
-    min_net_profit_per_slice_usd: float = 0.03
+    min_net_profit_per_slice_usd: float = 0.02
 
-    cooldown_seconds: int = 20
-    max_cycle_drawdown_usd: float = 4.50
+    cooldown_seconds: int = 30
+    max_cycle_drawdown_usd: float = 8.00
     loop_sleep_seconds: int = 5
     max_history_items: int = 200
     max_price_history: int = 250
@@ -209,10 +207,15 @@ class GoldDCAGridEngine:
 
     def fetch_simulated_price(self) -> float:
         self._sim_step += 1
-        base_price = 3615.0
-        wave = math.sin(self._sim_step * 0.12) * 38.0
-        ripple = math.cos(self._sim_step * 0.45) * 6.0
-        return round(base_price + wave + ripple, 4)
+        if self.state.price_history:
+            base_price = self.state.price_history[-1]
+        elif self.state.last_anchor_price is not None:
+            base_price = self.state.last_anchor_price
+        else:
+            base_price = 3000.0
+
+        delta_pct = (math.sin(self._sim_step * 0.25) * 0.0008) + (math.cos(self._sim_step * 0.6) * 0.0003)
+        return round(max(1.0, base_price * (1.0 + delta_pct)), 4)
 
     def _compute_composite_score(
         self,
@@ -225,18 +228,16 @@ class GoldDCAGridEngine:
         hist = self.state.price_history
         last_px = hist[-1]
 
-        # 1. Trend (0 a 35 pts)
         trend_score = 18.0
         if ema_fast is not None and ema_mid is not None and ema_mid > 0:
             diff_pct = ((last_px - ema_mid) / ema_mid) * 100.0
-            if ema_fast >= ema_mid and diff_pct >= -0.8:
+            if ema_fast >= ema_mid and diff_pct >= -1.0:
                 trend_score = 32.0
-            elif abs(diff_pct) <= 1.2:
+            elif abs(diff_pct) <= 1.5:
                 trend_score = 26.0
             else:
                 trend_score = 16.0
 
-        # 2. Momentum + Bollinger %B (0 a 25 pts)
         mom_score = 12.0
         if len(hist) >= 4:
             short_slope = (last_px - hist[-4]) / hist[-4] * 100.0
@@ -245,7 +246,6 @@ class GoldDCAGridEngine:
             elif short_slope >= -0.5:
                 mom_score += 5.0
         if bb_pct_b is not None:
-            # Zonas de respiro/reversão em grade (0.15 a 0.85) pontuam mais alto
             if 0.15 <= bb_pct_b <= 0.85:
                 mom_score += 15.0
             elif 0.0 <= bb_pct_b <= 1.0:
@@ -253,7 +253,6 @@ class GoldDCAGridEngine:
             else:
                 mom_score += 6.0
 
-        # 3. Flow / Spread (0 a 20 pts)
         if spread_pct is None:
             flow_score = 15.0
         elif spread_pct <= 0.02:
@@ -263,12 +262,11 @@ class GoldDCAGridEngine:
         else:
             flow_score = 10.0
 
-        # 4. Risk / ATR (0 a 20 pts)
         if atr_pct is None:
             risk_score = 15.0
-        elif 0.005 <= atr_pct <= 0.35:
+        elif 0.005 <= atr_pct <= 0.50:
             risk_score = 20.0
-        elif atr_pct <= 0.60:
+        elif atr_pct <= 1.00:
             risk_score = 15.0
         else:
             risk_score = 9.0
@@ -337,11 +335,14 @@ class GoldDCAGridEngine:
     def sync_existing_positions(self) -> None:
         if self.cfg.dry_run:
             logger.info(
-                "Modo DRY_RUN=True | Banca: $%.2f | Alavancagem máx: %.1fx ($%.2f) | Fatia: $%.2f | Máx fatias: %d | Faixa Índice: %.0f-%.0f",
+                "Modo DRY_RUN=True (preço real feed=%s) | Ativo: %s | Banca: $%.2f | Alavancagem máx: %.1fx ($%.2f) | Fatia: $%.2f | Degrau: %.2f%% | Máx fatias: %d | Faixa Índice: %.0f-%.0f",
+                self.cfg.use_live_price_feed,
+                self.cfg.symbol,
                 self.cfg.bankroll_usd,
                 self.cfg.max_leverage,
                 self.max_notional_allowed,
                 self.cfg.slice_notional,
+                self.cfg.grid_step_pct * 100.0,
                 self.cfg.max_open_slices,
                 self.cfg.entry_score_min,
                 self.cfg.entry_score_max,
@@ -366,7 +367,7 @@ class GoldDCAGridEngine:
 
         if self.cfg.slice_notional < self.cfg.min_order_notional:
             logger.error(
-                "Fatia $%.2f abaixo do mínimo de $%.2f da Hyperliquid.",
+                "Fatia $%.2f abaixo do mínimo de $%.2f configurado.",
                 self.cfg.slice_notional,
                 self.cfg.min_order_notional,
             )
@@ -496,25 +497,30 @@ def _create_bot_config() -> BotConfig:
         bankroll_usd=float(os.getenv("BANKROLL_USD", "300.0")),
         max_leverage=float(os.getenv("MAX_LEVERAGE", "4.0")),
         min_order_notional=float(os.getenv("MIN_ORDER_NOTIONAL", "15.0")),
-        slice_notional=float(os.getenv("SLICE_NOTIONAL", "20.00")),
+        slice_notional=float(os.getenv("SLICE_NOTIONAL", "20.0")),
         max_open_slices=int(os.getenv("MAX_OPEN_SLICES", "50")),
-        grid_step_pct=float(os.getenv("GRID_STEP_PCT", "0.004")),
+        grid_step_pct=float(os.getenv("GRID_STEP_PCT", "0.001")),
         take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.020")),
         early_exit_min_profit_pct=float(os.getenv("EARLY_EXIT_MIN_PROFIT_PCT", "0.005")),
         entry_score_min=float(os.getenv("ENTRY_SCORE_MIN", "80.0")),
         entry_score_max=float(os.getenv("ENTRY_SCORE_MAX", "100.0")),
         require_score_for_entry=os.getenv("REQUIRE_SCORE_FOR_ENTRY", "true").strip().lower() in ("1", "true", "yes", "on"),
         fee_rate_per_side=float(os.getenv("FEE_RATE_PER_SIDE", "0.0009")),
-        min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.03")),
-        cooldown_seconds=5 if fast_test else int(os.getenv("COOLDOWN_SECONDS", "20")),
-        max_cycle_drawdown_usd=float(os.getenv("MAX_CYCLE_DRAWDOWN_USD", "4.50")),
+        min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.02")),
+        cooldown_seconds=5 if fast_test else int(os.getenv("COOLDOWN_SECONDS", "30")),
+        max_cycle_drawdown_usd=float(os.getenv("MAX_CYCLE_DRAWDOWN_USD", "8.00")),
         loop_sleep_seconds=1 if fast_test else int(os.getenv("LOOP_SLEEP_SECONDS", "5")),
         max_history_items=int(os.getenv("MAX_HISTORY_ITEMS", "200")),
         max_price_history=int(os.getenv("MAX_PRICE_HISTORY", "250")),
     )
 
 
-app = FastAPI(title="Gold DCA + Grid Bot", version="1.3.0")
+app = FastAPI(
+    title="Painel Robô Ouro",
+    version="1.3.0",
+    docs_url=None,
+    redoc_url=None,
+)
 
 config = _create_bot_config()
 engine = GoldDCAGridEngine(config)
@@ -583,6 +589,7 @@ async def status() -> Dict[str, Any]:
         "uptime_seconds": int(time.time() - _started_at),
         "symbol": config.symbol,
         "dry_run": config.dry_run,
+        "grid_step_pct": config.grid_step_pct,
         "last_price": last_price,
         "last_anchor_price": engine.state.last_anchor_price,
         "composite_score": engine.state.composite_score,
@@ -707,7 +714,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="label">Preço Atual (Hyperliquid)</div>
         <div class="value" id="price">—</div>
         <div class="sub">Âncora grid: <span id="anchor">—</span></div>
-        <div class="sub">Distância p/ degrau (0.40%): <span id="grid-step-dist">--</span></div>
+        <div class="sub"><span id="grid-step-label">Distância p/ degrau (0.10%)</span>: <span id="grid-step-dist">--</span></div>
       </div>
       <div class="card">
         <div class="label">PnL Líquido Realizado</div>
@@ -783,7 +790,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('bankroll').textContent = Number(d.bankroll_usd).toFixed(2);
         document.getElementById('lev').textContent = Number(d.max_leverage).toFixed(1);
         document.getElementById('band-range').textContent = `${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)}`;
-        
+
         const score = Number(d.composite_score || 0);
         document.getElementById('score-val').textContent = `${score.toFixed(1)} / 100`;
         document.getElementById('score-bar').style.width = `${Math.max(0, Math.min(100, score))}%`;
@@ -832,9 +839,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         pnlEl.className = 'value ' + (pnlVal >= 0 ? 'pos' : 'neg');
 
         document.getElementById('fees').textContent = '-$' + Number(d.realized_fees_usd).toFixed(4);
-                const p = Number(d.last_price);
+
+        const p = Number(d.last_price);
         const a = Number(d.last_anchor_price);
-        const stepPct = Number(d.grid_step_pct ?? d.config?.grid_step_pct ?? 0.004) * 100;
+        const stepPct = Number(d.grid_step_pct ?? 0.001) * 100;
+        const stepLabelEl = document.getElementById('grid-step-label');
+        if (stepLabelEl) {
+          stepLabelEl.textContent = `Distância p/ degrau (${stepPct.toFixed(2)}%)`;
+        }
         const stepEl = document.getElementById('grid-step-dist');
         if (stepEl) {
           if (p > 0 && a > 0) {
@@ -848,6 +860,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             stepEl.textContent = '--';
           }
         }
+
         document.getElementById('slices').textContent = `${d.open_slices_count} / ${d.max_open_slices}`;
         document.getElementById('notional').textContent = `$${Number(d.current_notional_usd).toFixed(2)} / $${Number(d.max_notional_usd).toFixed(2)}`;
         document.getElementById('cycles').textContent = `${d.total_buys}C / ${d.total_sells}V`;
